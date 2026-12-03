@@ -173,6 +173,38 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+      - name: Pin the locked FreeBSD commit
+        run: |
+          python3 - <<'PYTHON'
+          from pathlib import Path
+          path = Path('device/drivers/Ath12kWifi/tools/fetch-sources.py')
+          text = path.read_text()
+          needle = (
+              '    revision = git(directory, "rev-parse", "HEAD")\n'
+              '    if revision != source["commit"]:\n'
+              '        raise SystemExit(f"{name}: expected {source[\'commit\']}, found {revision}; preserve the existing checkout and select the locked source")\n'
+          )
+          replacement = (
+              '    revision = git(directory, "rev-parse", "HEAD")\n'
+              '    if revision != source["commit"]:\n'
+              '        # A locked commit cannot be reproduced by cloning a branch that\n'
+              '        # keeps moving, so fetch the pinned revision itself.\n'
+              '        subprocess.run(["git", "-C", str(directory), "fetch", "--depth", "1",\n'
+              '                        "origin", source["commit"]], check=True)\n'
+              '        subprocess.run(["git", "-C", str(directory), "checkout", "--quiet",\n'
+              '                        "--force", source["commit"]], check=True)\n'
+              '        revision = git(directory, "rev-parse", "HEAD")\n'
+              '    if revision != source["commit"]:\n'
+              '        raise SystemExit(f"{name}: expected {source[\'commit\']}, found {revision}; preserve the existing checkout and select the locked source")\n'
+          )
+          if replacement in text:
+              print('the locked commit fetch is already present')
+          elif needle in text:
+              path.write_text(text.replace(needle, replacement))
+              print('patched', path)
+          else:
+              raise SystemExit('fetch-sources.py no longer matches the expected shape')
+          PYTHON
       - name: Prepare installation
         working-directory: UniXNU
         run: |
