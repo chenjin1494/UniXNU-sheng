@@ -230,6 +230,8 @@ jobs:
           else
             python3 ../device/scripts/prepare-macos-install.py --reuse-policies
           fi
+      - name: Relax the panic screen cave bound
+        run: python3 .github/patches/relax-panic-cave.py UniXNU/scripts/patch-xnu-entry-probe.py
       - name: Build images
         id: build-images
         working-directory: device
