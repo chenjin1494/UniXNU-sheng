@@ -87,9 +87,15 @@ jobs:
           ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
           path: uefi-sheng
           submodules: false
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.14'
+      - name: Ensure python
+        run: |
+          if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+            brew install python@3.14
+            echo "/opt/homebrew/opt/python@3.14/bin" >> "$GITHUB_PATH"
+            echo "/opt/homebrew/opt/python@3.14/libexec/bin" >> "$GITHUB_PATH"
+          fi
+          python3 --version
+          python3 -c 'import tomllib, hashlib, plistlib; print("python stdlib ready")'
       - name: Restore build inputs
         id: build-cache
         uses: actions/cache/restore@v4
