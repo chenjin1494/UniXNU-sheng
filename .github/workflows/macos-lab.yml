@@ -35,16 +35,39 @@ jobs:
       cache_key: ${{ inputs.kernel_cache_key }}
   images:
     if: ${{ !inputs.export_build_inputs }}
-    runs-on: macos-26
+    runs-on: bitrise-runner-UniXNU-sheng
     timeout-minutes: 360
     env:
-      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
       UNIXNU_IPSW_JOBS: 16
       HOMEBREW_NO_AUTO_UPDATE: 1
       GITHUB_TOKEN: ${{ github.token }}
       UNIXNU_UNIQUE_CHIP_ID: ${{ secrets.UNIXNU_UNIQUE_CHIP_ID }}
       UNIXNU_LAB_PASSWORD: ${{ secrets.UNIXNU_LAB_PASSWORD }}
     steps:
+      - name: Select Xcode
+        run: |
+          python3 - <<'PYTHON'
+          import glob, os, subprocess
+          from pathlib import Path
+          candidates = []
+          for app in sorted(glob.glob('/Applications/Xcode*.app')):
+              plist = Path(app) / 'Contents/Info.plist'
+              try:
+                  text = subprocess.check_output(['plutil', '-extract', 'CFBundleShortVersionString', 'raw', '-o', '-', str(plist)], text=True).strip()
+              except subprocess.CalledProcessError:
+                  continue
+              parts = tuple(int(p) for p in text.split('.') if p.isdigit())
+              if parts:
+                  candidates.append((parts, text, app))
+          if not candidates:
+              raise SystemExit('no Xcode installation found under /Applications')
+          candidates.sort()
+          _, version, app = candidates[-1]
+          with Path(os.environ['GITHUB_ENV']).open('a') as output:
+              output.write('DEVELOPER_DIR=' + app + '/Contents/Developer' + '\n')
+          print('selected Xcode', version, app)
+          PYTHON
+          xcodebuild -version
       - name: Check out device sources
         uses: actions/checkout@v4
         with:
@@ -70,6 +93,7 @@ jobs:
       - name: Restore build inputs
         id: build-cache
         uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
           key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}
           restore-keys: sheng-macos27-build-v1-${{ runner.os }}-
@@ -134,6 +158,7 @@ jobs:
       - name: Restore kernel compile records
         id: kernel-cache
         uses: actions/cache/restore@v4
+        continue-on-error: true
         with:
           key: ${{ steps.kernel-sdk.outputs.key }}-${{ github.run_id }}
           restore-keys: ${{ steps.kernel-sdk.outputs.key }}-
