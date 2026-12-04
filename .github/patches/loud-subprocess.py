@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
-"""Make the rust-pac-rewrite call report why it failed.
+"""Make the rust-pac-rewrite call report what it saw and why it failed.
 
-  loud-subprocess.py [TREE_OR_SCRIPTS_DIR ...]
+  loud-subprocess.py [PATH ...]
 
 The plugin build calls scripts/rust-pac-rewrite.py with check=True, so a
 non-zero exit surfaces as a bare CalledProcessError and the script's own
 message is lost in the runner log. This rewrites that call to capture stdout
-and stderr and print them before the build aborts.
+and stderr, print them, and then abort with the same status.
 
-It patches the arguments it is given plus every materialised tree copy, and
-exits 0 when everything it found was already patched.
+It patches every path it is given plus every materialised tree copy, and exits
+0 when everything it found was already patched.
 """
 import sys
 from pathlib import Path
@@ -18,16 +18,21 @@ ORIGINAL = """    subprocess.run([sys.executable, ROOT / 'scripts/rust-pac-rewri
                    check=True)
 """
 
-REPLACEMENT = """    _pac = subprocess.run([sys.executable, ROOT / 'scripts/rust-pac-rewrite.py', exe, OUT / 'NativeAdrenoMetal.map', 'libadreno_metal_bridge_pac.a'],
+REPLACEMENT = """    _pac_args = [exe, OUT / 'NativeAdrenoMetal.map', 'libadreno_metal_bridge_pac.a']
+    for _one in _pac_args[:2]:
+        _info = Path(_one)
+        sys.stderr.write('pac input %s exists=%s size=%s\\n' % (_one, _info.exists(), _info.stat().st_size if _info.exists() else '-'))
+    sys.stderr.write('pac python %s\\n' % sys.version.split()[0])
+    _pac = subprocess.run([sys.executable, ROOT / 'scripts/rust-pac-rewrite.py', *_pac_args],
                           capture_output=True, text=True)
+    sys.stderr.write('pac returncode %s\\n' % _pac.returncode)
+    sys.stderr.write('pac stdout %r\\n' % (_pac.stdout or '')[:4000])
+    sys.stderr.write('pac stderr %r\\n' % (_pac.stderr or '')[:4000])
     if _pac.returncode:
-        sys.stderr.write(_pac.stdout or '')
-        sys.stderr.write(_pac.stderr or '')
-        sys.stderr.write('rust-pac-rewrite failed: %s\\n' % _pac.returncode)
         sys.exit(_pac.returncode)
 """
 
-MARKER = 'rust-pac-rewrite failed:'
+MARKER = 'pac returncode'
 
 
 def patch(path):
