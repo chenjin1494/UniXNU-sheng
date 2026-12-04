@@ -22,13 +22,20 @@ import sys
 from pathlib import Path
 
 MARKER = "panic screen overruns the reserved cave"
-FLAG_MARKER = "'-fno-slp-vectorize'"
+FLAG_MARKER = "'-mbranch-protection=none'"
+LINK_MARKER = "'--icf=all'"
 
 SIZE_NEEDLE = "'-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',"
 SIZE_REPLACEMENT = ("'-fno-pic', '-mcmodel=tiny', '-Oz', "
                     "'-fomit-frame-pointer', '-finline-functions', '-fmerge-all-constants', "
                     "'-fno-unwind-tables', '-fno-asynchronous-unwind-tables', "
-                    "'-fno-vectorize', '-fno-slp-vectorize', f'-DVINFO={VINFO_VA:#x}UL',")
+                    "'-fno-vectorize', '-fno-slp-vectorize', '-fno-jump-tables', "
+                    "'-ffunction-sections', '-fdata-sections', '-mbranch-protection=none', "
+                    "'-DVINFO={VINFO_VA:#x}UL',")
+
+LINK_NEEDLE = "subprocess.run([lld, '-T', script, '-e', 'panic_screen', obj, '-o', elf], check=True)"
+LINK_REPLACEMENT = ("subprocess.run([lld, '-T', script, '-e', 'panic_screen', '--icf=all', "
+                    "'--gc-sections', obj, '-o', elf], check=True)")
 
 NEEDLE = '''        if load + len(code) > PANIC_CAVE_END:
             raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
@@ -65,6 +72,13 @@ def patch(path):
         raise SystemExit(f'{path}: the panic screen compile flags are not the expected shape')
     else:
         text = text.replace(SIZE_NEEDLE, SIZE_REPLACEMENT, 1)
+        changed = True
+    if LINK_MARKER in text:
+        print(f'{path}: already links the panic screen with identical-code folding')
+    elif LINK_NEEDLE not in text:
+        raise SystemExit(f'{path}: the panic screen link is not the expected shape')
+    else:
+        text = text.replace(LINK_NEEDLE, LINK_REPLACEMENT, 1)
         changed = True
     if not changed:
         return
