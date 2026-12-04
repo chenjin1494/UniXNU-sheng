@@ -1,4 +1,11 @@
-"""Allow the diagnostic panic screen to use padding past the reserved cave.
+"""Allow the diagnostic panic screen to use padding past the reserved cave, and
+compile it for size.
+
+The Xcode 27 clang emits a panic renderer 0x18 bytes larger than the one the
+reserved 0xa40-byte window was sized for.  `-Oz` alone does not shrink it, so
+the freestanding compile also disables frame pointers, exception tables,
+auto-vectorisation and constant duplication, which recovers the difference
+without changing the renderer's behaviour.
 
 The core script reserves one 0x60-byte probe cave for the panic renderer and
 refuses a screen that ends past ``PANIC_CAVE_END``.  The macOS 27.3 build of
@@ -15,6 +22,13 @@ import sys
 from pathlib import Path
 
 MARKER = "panic screen overruns the reserved cave"
+FLAG_MARKER = "'-fno-slp-vectorize'"
+
+SIZE_NEEDLE = "'-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',"
+SIZE_REPLACEMENT = ("'-fno-pic', '-mcmodel=tiny', '-Oz', "
+                    "'-fomit-frame-pointer', '-finline-functions', '-fmerge-all-constants', "
+                    "'-fno-unwind-tables', '-fno-asynchronous-unwind-tables', "
+                    "'-fno-vectorize', '-fno-slp-vectorize', f'-DVINFO={VINFO_VA:#x}UL',")
 
 NEEDLE = '''        if load + len(code) > PANIC_CAVE_END:
             raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
@@ -40,12 +54,24 @@ def main(argv):
         raise SystemExit(__doc__)
     path = Path(argv[1])
     text = path.read_text()
+    changed = False
     if MARKER in text:
         print(f'{path}: already accepts padding past the cave')
-        return 0
-    if NEEDLE not in text:
+    elif NEEDLE not in text:
         raise SystemExit(f'{path}: the panic screen bound check is not the expected shape')
-    path.write_text(text.replace(NEEDLE, REPLACEMENT))
+    else:
+        text = text.replace(NEEDLE, REPLACEMENT)
+        changed = True
+    if FLAG_MARKER in text:
+        print(f'{path}: already compiles the panic screen for size')
+    elif SIZE_NEEDLE not in text:
+        raise SystemExit(f'{path}: the panic screen compile flags are not the expected shape')
+    else:
+        text = text.replace(SIZE_NEEDLE, SIZE_REPLACEMENT, 1)
+        changed = True
+    if not changed:
+        return 0
+    path.write_text(text)
     compile(path.read_text(), str(path), 'exec')
     print(f'{path}: patched')
     return 0
