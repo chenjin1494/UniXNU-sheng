@@ -52,7 +52,7 @@ FLAG_REPLACEMENT = ("'-Oz', '-fomit-frame-pointer', '-finline-functions', '-fmer
                     "'-fno-unwind-tables', '-fno-asynchronous-unwind-tables', "
                     "'-fno-vectorize', '-fno-slp-vectorize', '-fno-jump-tables', "
                     "'-ffunction-sections', '-fdata-sections', '-mbranch-protection=none', "
-                    "'-DVINFO={VINFO_VA:#x}UL',")
+                    "f'-DVINFO={VINFO_VA:#x}UL',")
 
 LINK_NEEDLE = "subprocess.run([lld, '-T', script, '-e', 'panic_screen', obj, '-o', elf], check=True)"
 LINK_REPLACEMENT = ("subprocess.run([lld, '-T', script, '-e', 'panic_screen', '--icf=all', "
@@ -71,6 +71,10 @@ def patch(path):
         changed = True
     if FLAG_MARKER in text:
         print(f'{path}: already compiles the panic screen for size')
+        if FLAG_NEEDLE in text or "f'-DVINFO=" not in text:
+            text = text.replace("'-DVINFO={VINFO_VA:#x}UL',", "f'-DVINFO={VINFO_VA:#x}UL',", 1)
+            print(f'{path}: restored the f-string VINFO definition')
+            changed = True
     elif FLAG_NEEDLE not in text:
         raise SystemExit(f'{path}: the panic screen compile flags are not the expected shape')
     else:
