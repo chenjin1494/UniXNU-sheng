@@ -74,19 +74,30 @@ def patch(path):
 
 
 def main(argv):
-    """Patch the source copy and every materialised tree copy of the script."""
-    targets = [Path(item) for item in argv[1:]]
-    targets += sorted(Path('.').glob('UniXNU/out/sheng/*/*/tree/scripts/patch-xnu-entry-probe.py'))
-    seen = set()
-    for path in targets:
-        if path in seen:
-            continue
-        seen.add(path)
-        if not path.is_file():
-            raise SystemExit(f'{path}: no such script')
-        patch(path)
-    if not seen:
+    """Patch the source copy, then make every materialised tree copy match it.
+
+    The runner keeps its workspace between jobs, so out/<device>/<profile>/<config>/
+    tree/scripts can hold a stale copy of the script from an older core revision.
+    The payload stage runs the script from there, so the tree copy is overwritten
+    with the patched source instead of being inspected on its own.
+    """
+    if len(argv) != 2:
         raise SystemExit(__doc__)
+    source = Path(argv[1])
+    if not source.is_file():
+        raise SystemExit(f'{source}: no such script')
+    patch(source)
+    text = source.read_text()
+    copies = sorted(Path('.').glob('UniXNU/out/sheng/*/*/tree/scripts/patch-xnu-entry-probe.py'))
+    for copy in copies:
+        if copy.read_text() == text:
+            print(f'{copy}: up to date with {source}')
+            continue
+        copy.write_text(text)
+        compile(copy.read_text(), str(copy), 'exec')
+        print(f'{copy}: replaced with the patched {source}')
+    if not copies:
+        print(f'{source}: no tree copy to refresh')
     return 0
 
 
