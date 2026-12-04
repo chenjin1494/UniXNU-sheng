@@ -94,12 +94,22 @@ jobs:
           submodules: false
       - name: Ensure python
         run: |
-          if ! python3 -c 'import sys; raise SystemExit(0 if sys.version_info >= (3, 11) else 1)'; then
+          # The image ships an asdf shim python3.14 whose install may be missing;
+          # meson resolves python3.14 from PATH, so shadow the shim with a real one.
+          if ! python3.14 --version >/dev/null 2>&1; then
             brew install python@3.14
-            echo "/opt/homebrew/opt/python@3.14/bin" >> "$GITHUB_PATH"
-            echo "/opt/homebrew/opt/python@3.14/libexec/bin" >> "$GITHUB_PATH"
+          fi
+          keg="$(brew --prefix python@3.14 2>/dev/null || true)"
+          if [ -n "$keg" ]; then
+            for dir in "$keg/bin" "$keg/libexec/bin"; do
+              if [ -x "$dir/python3.14" ]; then
+                echo "PATH=$dir:$PATH" >> "$GITHUB_ENV"
+                PATH="$dir:$PATH"
+              fi
+            done
           fi
           python3 --version
+          python3.14 --version
           python3 -c 'import tomllib, hashlib, plistlib; print("python stdlib ready")'
       - name: Restore build inputs
         id: build-cache
