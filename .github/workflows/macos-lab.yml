@@ -61,8 +61,13 @@ jobs:
                   candidates.append((parts, text, app))
           if not candidates:
               raise SystemExit('no Xcode installation found under /Applications')
+          for parts, version, app in candidates:
+              print('found Xcode', version, app)
+          # The packaging path is documented against Xcode 26.6, and the EDK2
+          # BaseTools lexer does not build with the 27.2 SDK, so prefer 26.x.
+          preferred = [c for c in candidates if c[0][:2] == (26, 6)]
           candidates.sort()
-          _, version, app = candidates[-1]
+          _, version, app = (preferred or candidates)[-1]
           with Path(os.environ['GITHUB_ENV']).open('a') as output:
               output.write('DEVELOPER_DIR=' + app + '/Contents/Developer' + '\n')
           print('selected Xcode', version, app)
