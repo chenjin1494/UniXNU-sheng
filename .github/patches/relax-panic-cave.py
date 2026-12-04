@@ -49,10 +49,7 @@ REPLACEMENT = '''        if load + len(code) > PANIC_CAVE_END:
 '''
 
 
-def main(argv):
-    if len(argv) != 2:
-        raise SystemExit(__doc__)
-    path = Path(argv[1])
+def patch(path):
     text = path.read_text()
     changed = False
     if MARKER in text:
@@ -70,10 +67,26 @@ def main(argv):
         text = text.replace(SIZE_NEEDLE, SIZE_REPLACEMENT, 1)
         changed = True
     if not changed:
-        return 0
+        return
     path.write_text(text)
     compile(path.read_text(), str(path), 'exec')
     print(f'{path}: patched')
+
+
+def main(argv):
+    """Patch the source copy and every materialised tree copy of the script."""
+    targets = [Path(item) for item in argv[1:]]
+    targets += sorted(Path('.').glob('UniXNU/out/sheng/*/*/tree/scripts/patch-xnu-entry-probe.py'))
+    seen = set()
+    for path in targets:
+        if path in seen:
+            continue
+        seen.add(path)
+        if not path.is_file():
+            raise SystemExit(f'{path}: no such script')
+        patch(path)
+    if not seen:
+        raise SystemExit(__doc__)
     return 0
 
 
