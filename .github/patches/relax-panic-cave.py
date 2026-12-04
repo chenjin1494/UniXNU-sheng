@@ -56,7 +56,9 @@ FLAG_REPLACEMENT = ("'-Oz', '-fomit-frame-pointer', '-finline-functions', '-fmer
 
 LINK_NEEDLE = "subprocess.run([lld, '-T', script, '-e', 'panic_screen', obj, '-o', elf], check=True)"
 LINK_REPLACEMENT = ("subprocess.run([lld, '-T', script, '-e', 'panic_screen', '--icf=all', "
-                    "'--gc-sections', obj, '-o', elf], check=True)")
+                    "obj, '-o', elf], check=True)")
+LINK_GC = "'-e', 'panic_screen', '--icf=all', '--gc-sections', "
+LINK_FIXED = "'-e', 'panic_screen', '--icf=all', "
 
 
 def patch(path):
@@ -79,6 +81,12 @@ def patch(path):
         raise SystemExit(f'{path}: the panic screen compile flags are not the expected shape')
     else:
         text = text.replace(FLAG_NEEDLE, FLAG_REPLACEMENT, 1)
+        changed = True
+    if LINK_GC in text:
+        # --gc-sections drops .text.a_common, and the common panic funnel is the
+        # documented entry, so the link must keep every section it places.
+        text = text.replace(LINK_GC, LINK_FIXED, 1)
+        print(f'{path}: stopped collecting sections the common entry lives in')
         changed = True
     if LINK_MARKER in text:
         print(f'{path}: already links the panic screen with identical-code folding')
