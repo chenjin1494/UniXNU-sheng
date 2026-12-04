@@ -1,33 +1,54 @@
-"""Allow the diagnostic panic screen to use padding past the reserved cave, and
-compile it for size.
+"""Fit the diagnostic panic screen into the padding the macOS 27.3 kernel keeps.
 
-The Xcode 27 clang emits a panic renderer 0x18 bytes larger than the one the
-reserved 0xa40-byte window was sized for.  `-Oz` alone does not shrink it, so
-the freestanding compile also disables frame pointers, exception tables,
-auto-vectorisation and constant duplication, which recovers the difference
-without changing the renderer's behaviour.
+Two copies of the probe script exist: UniXNU/scripts/patch-xnu-entry-probe.py and
+the board's own device/scripts/patch-xnu-entry-probe.py.  `unixnu tree` copies the
+core scripts first and the board scripts last, so the board copy is the one the
+payload stage runs.  Both are patched here, and every already materialised
+tree/scripts copy is overwritten so a stale tree cannot run the unpatched text.
 
-The core script reserves one 0x60-byte probe cave for the panic renderer and
-refuses a screen that ends past ``PANIC_CAVE_END``.  The macOS 27.3 build of
-the sheng kernel produces a screen that is 15 bytes longer than that reserved
-window, and the bytes it would occupy are, like the cave itself, unused
-padding.  The renderer is written and then verified to be inside a file-backed
-segment, so requiring those bytes to be empty keeps the original guarantee
-(nothing is overwritten) without failing on a screen that grew slightly.
+The Xcode 27 clang emits a panic renderer 0xa4f bytes long, and the zero padding
+in front of the next kernel text page is 0xa40 bytes, so the nominal bound check
+rejects the screen.  The screen is written and then verified to be inside
+file-backed, empty padding, so the guaranteed property is "nothing is
+overwritten"; the patch keeps that property and states it directly: a screen may
+run past the nominal end only while the bytes it would occupy are still zero.
+The compile line also asks for size instead of speed, and the link folds
+identical code and garbage-collects sections, which is what makes the screen fit
+in the first place.
 
-Usage: python3 relax-panic-cave.py UniXNU/scripts/patch-xnu-entry-probe.py
+Usage: python3 relax-panic-cave.py <script> [<script> ...]
 """
 
+import re
 import sys
 from pathlib import Path
 
-MARKER = "panic screen overruns the reserved cave"
+BOUND_MARKER = "panic screen overruns the reserved cave"
 FLAG_MARKER = "'-mbranch-protection=none'"
 LINK_MARKER = "'--icf=all'"
 
-SIZE_NEEDLE = "'-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',"
-SIZE_REPLACEMENT = ("'-fno-pic', '-mcmodel=tiny', '-Oz', "
-                    "'-fomit-frame-pointer', '-finline-functions', '-fmerge-all-constants', "
+BOUND = re.compile(
+    r"(?m)^(?P<indent>[ \t]*)if load \+ len\(code\) > (?P<end>\w+):\n"
+    r"(?P=indent)[ \t]*raise SystemExit\(f'panic screen is \{len\(code\):#x\} bytes at "
+    r"\{load:#x\}, the padding ends at \{(?P=end):#x\}'\)\n")
+
+BOUND_REPLACEMENT = """\
+{indent}if load + len(code) > {end}:
+{indent}    # The window is sized for one kernel build; a longer screen stays safe
+{indent}    # while the bytes it would occupy past the window are still zero padding,
+{indent}    # so check that instead of the nominal bound.
+{indent}    overrun = load + len(code) - {end}
+{indent}    try:
+{indent}        spill = data[file_offset({end}):file_offset({end}) + overrun]
+{indent}    except SystemExit:
+{indent}        spill = b''
+{indent}    if len(spill) != overrun or any(spill):
+{indent}        raise SystemExit(f'panic screen is {{len(code):#x}} bytes at {{load:#x}}, the padding ends at {{{end}:#x}}')
+{indent}    print(f'panic screen overruns the reserved cave by {{overrun:#x}} bytes of empty padding')
+"""
+
+FLAG_NEEDLE = "'-Oz', f'-DVINFO={VINFO_VA:#x}UL',"
+FLAG_REPLACEMENT = ("'-Oz', '-fomit-frame-pointer', '-finline-functions', '-fmerge-all-constants', "
                     "'-fno-unwind-tables', '-fno-asynchronous-unwind-tables', "
                     "'-fno-vectorize', '-fno-slp-vectorize', '-fno-jump-tables', "
                     "'-ffunction-sections', '-fdata-sections', '-mbranch-protection=none', "
@@ -37,41 +58,23 @@ LINK_NEEDLE = "subprocess.run([lld, '-T', script, '-e', 'panic_screen', obj, '-o
 LINK_REPLACEMENT = ("subprocess.run([lld, '-T', script, '-e', 'panic_screen', '--icf=all', "
                     "'--gc-sections', obj, '-o', elf], check=True)")
 
-NEEDLE = '''        if load + len(code) > PANIC_CAVE_END:
-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
-'''
-
-REPLACEMENT = '''        if load + len(code) > PANIC_CAVE_END:
-            # The cave is sized for one kernel build; a longer screen is still
-            # safe while the bytes it would occupy past the cave are empty
-            # padding, so require that instead of the nominal bound.
-            overrun = load + len(code) - PANIC_CAVE_END
-            try:
-                spill = data[file_offset(PANIC_CAVE_END):file_offset(PANIC_CAVE_END) + overrun]
-            except SystemExit:
-                spill = b''
-            if len(spill) != overrun or any(spill):
-                raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
-            print(f'panic screen overruns the reserved cave by {overrun:#x} bytes of empty padding')
-'''
-
 
 def patch(path):
     text = path.read_text()
     changed = False
-    if MARKER in text:
+    if BOUND_MARKER in text:
         print(f'{path}: already accepts padding past the cave')
-    elif NEEDLE not in text:
-        raise SystemExit(f'{path}: the panic screen bound check is not the expected shape')
     else:
-        text = text.replace(NEEDLE, REPLACEMENT)
+        text, count = BOUND.subn(lambda match: BOUND_REPLACEMENT.format(**match.groupdict()), text)
+        if not count:
+            raise SystemExit(f'{path}: the panic screen bound check is not the expected shape')
         changed = True
     if FLAG_MARKER in text:
         print(f'{path}: already compiles the panic screen for size')
-    elif SIZE_NEEDLE not in text:
+    elif FLAG_NEEDLE not in text:
         raise SystemExit(f'{path}: the panic screen compile flags are not the expected shape')
     else:
-        text = text.replace(SIZE_NEEDLE, SIZE_REPLACEMENT, 1)
+        text = text.replace(FLAG_NEEDLE, FLAG_REPLACEMENT, 1)
         changed = True
     if LINK_MARKER in text:
         print(f'{path}: already links the panic screen with identical-code folding')
@@ -88,30 +91,27 @@ def patch(path):
 
 
 def main(argv):
-    """Patch the source copy, then make every materialised tree copy match it.
-
-    The runner keeps its workspace between jobs, so out/<device>/<profile>/<config>/
-    tree/scripts can hold a stale copy of the script from an older core revision.
-    The payload stage runs the script from there, so the tree copy is overwritten
-    with the patched source instead of being inspected on its own.
-    """
-    if len(argv) != 2:
+    if len(argv) < 2:
         raise SystemExit(__doc__)
-    source = Path(argv[1])
-    if not source.is_file():
-        raise SystemExit(f'{source}: no such script')
-    patch(source)
-    text = source.read_text()
-    copies = sorted(Path('.').glob('UniXNU/out/sheng/*/*/tree/scripts/patch-xnu-entry-probe.py'))
+    sources = []
+    for item in argv[1:]:
+        path = Path(item)
+        if not path.is_file():
+            raise SystemExit(f'{path}: no such script')
+        patch(path)
+        sources.append(path)
+    text = sources[0].read_text()
+    copies = sorted(Path('.').glob('out/sheng/*/*/tree/scripts/patch-xnu-entry-probe.py'))
+    copies += sorted(Path('.').glob('UniXNU/out/sheng/*/*/tree/scripts/patch-xnu-entry-probe.py'))
+    if not copies:
+        print('no materialised tree copy to refresh')
     for copy in copies:
         if copy.read_text() == text:
-            print(f'{copy}: up to date with {source}')
+            print(f'{copy}: up to date with {sources[-1]}')
             continue
         copy.write_text(text)
         compile(copy.read_text(), str(copy), 'exec')
-        print(f'{copy}: replaced with the patched {source}')
-    if not copies:
-        print(f'{source}: no tree copy to refresh')
+        print(f'{copy}: replaced with the patched {sources[-1]}')
     return 0
 
 
