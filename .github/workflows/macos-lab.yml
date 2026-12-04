@@ -1,4 +1,4 @@
-﻿name: sheng macOS lab
+name: sheng macOS lab
 
 on:
   workflow_dispatch:
@@ -237,6 +237,8 @@ jobs:
           fi
       - name: Relax the panic screen cave bound
         run: python3 device/.github/patches/relax-panic-cave.py device/scripts/patch-xnu-entry-probe.py UniXNU/scripts/patch-xnu-entry-probe.py
+      - name: Log everything to the frame buffer
+        run: python3 device/.github/patches/verbose-log.py uefi-sheng
       - name: Build images
         id: build-images
         working-directory: device
