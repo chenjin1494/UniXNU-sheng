@@ -250,7 +250,7 @@ jobs:
       - name: Log everything to the frame buffer
         run: python3 device/.github/patches/verbose-log.py uefi-sheng
       - name: Report plugin build failures
-        run: python3 device/.github/patches/loud-subprocess.py UniXNU
+        run: python3 device/.github/patches/loud-subprocess.py UniXNU/scripts/build-adreno-metal-plugin.py UniXNU
       - name: Build images
         id: build-images
         working-directory: device

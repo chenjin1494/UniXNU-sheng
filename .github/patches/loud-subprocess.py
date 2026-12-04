@@ -45,7 +45,9 @@ def main(argv):
     for raw in argv:
         path = Path(raw)
         if path.is_dir():
-            path = path / 'build-adreno-metal-plugin.py'
+            direct = path / 'build-adreno-metal-plugin.py'
+            nested = path / 'scripts/build-adreno-metal-plugin.py'
+            path = direct if direct.is_file() else nested
         if path.is_file():
             targets.append(path)
     for tree in sorted(Path('.').glob('UniXNU/out/sheng/*/*/tree')) + sorted(Path('.').glob('tree')):
