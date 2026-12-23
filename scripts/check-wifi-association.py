@@ -24,6 +24,7 @@ events = section('// events\n', 'using channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
 notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
 callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
+cached_only = 'void on_scan_done()' + section('void on_scan_done()', 'thread_call_t gCachedScan;') + '#if !SHENG_WIFI_ETHERNET\n// 24A446 Apple80211ScanAsync' + section('#if !SHENG_WIFI_ETHERNET\n// 24A446 Apple80211ScanAsync', 'void on_connect_done(')
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
 scan = 'int scan(apple80211req &rq, uint32_t type = kScanReq) { struct Out { uint8_t raw[5120]; } out{}; nw_wifi_status st; visible_status(st);' + section('case kScanReq: case kScanReqMultiple: {', 'case kAssociate:')
@@ -82,11 +83,19 @@ static void sheng_wifi_wake() {}
 static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
 static void *gCachedScan;
+static unsigned last_delay_ms, delayed_calls;
 static constexpr int kMillisecondScale = 1;
 static void cached_scan_done(void *, void *) {}
-static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
-static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
-static void thread_call_enter_delayed(void *, uint64_t) {}
+#if !SHENG_WIFI_ETHERNET
+static unsigned cancel_calls;
+using thread_call_t = void *;
+using thread_call_param_t = void *;
+static void thread_call_free(void *) {}
+static void thread_call_cancel(void *) { ++cancel_calls; }
+#endif
+static void *thread_call_allocate(void (*fn)(void *, void *), void *) { return reinterpret_cast<void *>(fn); }
+static void clock_interval_to_deadline(unsigned ms, int, uint64_t *value) { *value = ms; }
+static void thread_call_enter_delayed(void *, uint64_t ms) { ++delayed_calls; last_delay_ms = static_cast<unsigned>(ms); }
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
 static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
@@ -103,7 +112,9 @@ static void IOSleep(unsigned ms) {
 #define nw_wifi_teardown_pending nw_wifi_teardown_pending_mock
 #define nw_wifi_power nw_wifi_power_mock
 // Stand-ins for the BSD event sink; production event serialization runs below.
+#if !SHENG_WIFI_ETHERNET
 static int gIf = 1;
+#endif
 static constexpr unsigned IFF_RUNNING = 0x40;
 static constexpr unsigned KEV_VENDOR_APPLE = 1, KEV_NETWORK_CLASS = 1, KEV_DL_SUBCLASS = 2;
 static constexpr unsigned KEV_DL_LINK_ON = 16, KEV_DL_LINK_OFF = 17, IFNET_FAMILY_ETHERNET = 2;
@@ -115,9 +126,11 @@ struct kev_msg {
 };
 struct Event { uint32_t cls, code; std::vector<uint8_t> data; };
 static std::vector<Event> sent;
+#if !SHENG_WIFI_ETHERNET
 static int ifnet_set_flags(int, unsigned flags, unsigned mask) {
     if_flags = (if_flags & ~mask) | (flags & mask); return 0;
 }
+#endif
 static int sheng_kev_post(kev_msg *msg) {
     Event event{msg->kev_class, msg->event_code, {}};
     for (auto &v : msg->dv) {
@@ -126,6 +139,18 @@ static int sheng_kev_post(kev_msg *msg) {
     }
     sent.push_back(event); return 0;
 }
+#if SHENG_WIFI_ETHERNET
+static void sheng_ethernet_wifi_link(bool up) {
+    if_flags = up ? (if_flags | IFF_RUNNING) : (if_flags & ~IFF_RUNNING);
+    struct { struct net_event_data data; } payload{};
+    payload.data.if_family = IFNET_FAMILY_ETHERNET; payload.data.if_unit = 0; memcpy(payload.data.if_name, "en", 3);
+    kev_msg msg{}; msg.vendor_code = KEV_VENDOR_APPLE; msg.kev_class = KEV_NETWORK_CLASS;
+    msg.kev_subclass = KEV_DL_SUBCLASS; msg.event_code = up ? KEV_DL_LINK_ON : KEV_DL_LINK_OFF;
+    msg.dv[0].data_length = sizeof payload; msg.dv[0].data_ptr = &payload;
+    (void)sheng_kev_post(&msg);
+}
+static void sheng_ethernet_wifi_speed(uint64_t) {}
+#endif
 static uint8_t seen_ssid[32], seen_bssid[6];
 static char seen_key[64];
 static size_t seen_ssid_length, seen_key_length;
@@ -190,9 +215,14 @@ int main() {
         }
         rq = fixture(length, 0, 0); memset(wire + 0x30 + shift, 0, 6);
         assert(associate(rq) == 0 && calls == 1 && !had_key && !had_bssid && !gKeyed);
-        for (unsigned n : {1u, 7u, 64u, 65u}) {
+        for (unsigned n : {1u, 7u, 65u}) {
             rq = fixture(length, n, 10); assert(associate(rq) == EINVAL && calls == 0);
         }
+        // 64-byte all-hex cipher-10 input is rejected (ambiguous with PMK); non-hex 64-byte SAE password passes through.
+        rq = fixture(length, 64, 10); memset(wire + 0x48 + shift, 'a', 64);
+        assert(associate(rq) == EINVAL && calls == 0);
+        rq = fixture(length, 64, 10); memset(wire + 0x48 + shift, 'p', 64);
+        assert(associate(rq) == 0 && calls == 1 && seen_key_length == 64 && !memcmp(seen_key, wire + 0x48 + shift, 64));
         rq = fixture(length, 31, 6); assert(associate(rq) == EINVAL && calls == 0);
         rq = fixture(length, 32, 32); assert(associate(rq) == EINVAL && calls == 0);
         for (unsigned n : {0u, 33u}) {
@@ -220,18 +250,24 @@ int main() {
     on_connect_done(NW_RES_OK);
     assert(gAssocResult == 1 && (if_flags & IFF_RUNNING));
     assert(sent.size() == 5 && sent[1].cls == 6 && sent[1].code == 9);
+#if SHENG_WIFI_ETHERNET
     assert(sent[1].data.size() == 564 && !memcmp(sent[1].data.data(), "en0\0", 4));
+#else
+    assert(sent[1].data.size() == 556 && !memcmp(sent[1].data.data(), "en0\0", 4));
+#endif
     // APPLE80211_M_BSSID_CHANGED (code 3) carries the 28-byte payload with reason = 3 (LINK_UP_JOIN) at offset 0x18.
     assert(sent[3].cls == 6 && sent[3].code == 3 && sent[3].data.size() == 16 + 28);
     uint32_t bssid_reason = 0;
     memcpy(&bssid_reason, sent[3].data.data() + 16 + 0x18, 4);
     assert(bssid_reason == 3);
-    // Offsets and result mapping are from the actual 26C5035r IO80211 / wifip2pd consumer (548 B).
+    // Offsets and result mapping match 24A446 (540 B) and 26C5035r (548 B) consumers.
     uint32_t actual, valid;
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4);
     assert(actual == 1 && valid == 1);
+#if SHENG_WIFI_ETHERNET
     assert(!memcmp(sent[1].data.data() + 16 + 0x21c, "\x02\x11\x22\x33\x44\x55", 6));
+#endif
     int32_t result = -1;
     // Even a same-name request must authenticate; never synthesize success.
     sent.clear(); const int queued = calls;
@@ -298,7 +334,11 @@ int main() {
     assert(sent.empty()); // A callback cannot manufacture authorization from an idle snapshot.
     gJoinPending = true; on_connect_done(NW_RES_BAD_KEY);
     assert(!(if_flags & IFF_RUNNING) && gAssocResult == 21 && sent.size() == 2);
+#if SHENG_WIFI_ETHERNET
     assert(sent[1].code == 9 && sent[1].data.size() == 564);
+#else
+    assert(sent[1].code == 9 && sent[1].data.size() == 556);
+#endif
     memcpy(&actual, sent[1].data.data() + 16 + 0x214, 4);
     memcpy(&valid, sent[1].data.data() + 16 + 0x218, 4); assert(actual == 21 && valid == 1);
     // Redundant SET POWER ON while already powered and connected must NOT nuke the live association.
@@ -386,16 +426,59 @@ int main() {
         assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
         mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
     }
+    // Cached-only scan (scanType == 3) with held BSS entries:
+    // On iPadOS (!SHENG_WIFI_ETHERNET), schedule async kEvScanDone after 20 ms so 24A446 Apple80211ScanAsync does not hang forever,
+    // and cancel it cleanly without merging if a real scan arrives before the timer fires.
+    {
+        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_IDLE;
+        gScanning = 0; mock_bss_count = 9; delayed_calls = 0; last_delay_ms = 0;
+#if !SHENG_WIFI_ETHERNET
+        cancel_calls = 0;
+#endif
+        memset(&gAir, 0, sizeof gAir);
+        uint8_t cached_wire[128]{};
+        { uint32_t st = kScanTypeCached; memcpy(cached_wire + 0x34, &st, 4); }
+        apple80211req csr = {sizeof cached_wire, reinterpret_cast<user_addr_t>(cached_wire)};
+        const unsigned sc_before = scan_calls;
+        sent.clear();
+#if !SHENG_WIFI_ETHERNET
+        assert(scan(csr) == 0 && scan_calls == sc_before && gScanning == kScanCachedOnly && delayed_calls == 1 && last_delay_ms == 20);
+        // Second cached-only request while pending does not re-arm or emit synchronously.
+        assert(scan(csr) == 0 && scan_calls == sc_before && gScanning == kScanCachedOnly && delayed_calls == 1);
+        // Completion clears gScanning and posts kEvScanDone (class 6, code 10).
+        cached_only_done(nullptr, nullptr);
+        assert(gScanning == kScanIdle && sent.size() == 1 && sent[0].cls == 6 && sent[0].code == 10);
+        // Real scan arriving while cached-only timer is pending cancels timer and marks gAir (not merged).
+        sent.clear();
+        assert(scan(csr) == 0 && gScanning == kScanCachedOnly && delayed_calls == 2 && cancel_calls == 0);
+        uint8_t real_wire[128]{};
+        apple80211req rsr = {sizeof real_wire, reinterpret_cast<user_addr_t>(real_wire)};
+        mock_now_ms = 300000;
+        assert(scan(rsr) == 0 && gScanning == kScanReal && cancel_calls == 1 && scan_calls == sc_before + 1 && gAir.every_ms == 300000);
+        // Stale cached_only_done firing after real scan started is ignored.
+        cached_only_done(nullptr, nullptr);
+        assert(gScanning == kScanReal && sent.empty());
+        // Real scan completion clears gScanning and posts kEvScanDone.
+        on_scan_done();
+        assert(gScanning == kScanIdle && sent.size() == 1 && sent[0].cls == 6 && sent[0].code == 10);
+#else
+        assert(scan(csr) == 0 && scan_calls == sc_before && gScanning == 0 && delayed_calls == 0);
+#endif
+        mock_bss_count = 0;
+        (void)0;
+    }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + cached_only + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
-subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
-                '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
-                str(out / 'test.cpp'), '-o', str(out / 'test')], check=True)
-subprocess.run([str(out / 'test')], check=True)
+for eth_mode in (0, 1):
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    f'-DSHENG_WIFI_ETHERNET={eth_mode}',
+                    '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
+                    str(out / 'test.cpp'), '-o', str(out / f'test-{eth_mode}')], check=True)
+    subprocess.run([str(out / f'test-{eth_mode}')], check=True)
 (out / 'report.json').write_text(json.dumps({
     'passed': True, 'source_sha256': hashlib.sha256(source.encode()).hexdigest(),
-    'copyin_and_station_substituted': True, 'hardware_verified': False,
+    'copyin_and_station_substituted': True, 'modes': [0, 1], 'hardware_verified': False,
 }, indent=2) + '\n')

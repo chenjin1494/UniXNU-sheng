@@ -1033,6 +1033,27 @@ static int memBcmCompletionTest() {
     CHECK((rsc[cmd1DataIdx] & (1u << 30)) != 0u);
     CHECK((rsc[cmd2DataIdx] & (1u << 30)) != 0u);
     CHECK(applyMemBcmTier(0));
+    // 6b2. Repeatedly stalled TCS 2 drains cleanly and latches gMemBcm.stalled so future votes stop locking smmu_lock.
+    rsc[statusIdx] = 0u;
+    rsc[cmd0StatusIdx] = 0u;
+    rsc[cmd1StatusIdx] = 0u;
+    rsc[cmd2StatusIdx] = 0u;
+    rsc[irqStatusIdx] = 0u;
+    gBusySchedule.assign(20, {0, 0, 0, 0, 0, 0, 0, 0});
+    gSleepCalls = 0;
+    CHECK(!applyMemBcmTier(2));
+    CHECK(gMemBcm.inFlight && hostSharedHeld && !gMemBcm.stalled);
+    for (unsigned p = 0; p < kMemBcmStallDisablePolls; ++p) reclaimMemBcmInFlight();
+    CHECK(gMemBcm.inFlight && hostSharedHeld && gMemBcm.stallPolls == kMemBcmStallDisablePolls);
+    rsc[statusIdx] = 1u;
+    rsc[cmd0StatusIdx] = 1u << 16;
+    rsc[cmd1StatusIdx] = 1u << 16;
+    rsc[cmd2StatusIdx] = 1u << 16;
+    reclaimMemBcmInFlight();
+    CHECK(!gMemBcm.inFlight && !hostSharedHeld && gMemBcm.stalled && gMemBcm.stallPolls == 0);
+    CHECK(!applyMemBcmTier(2) && !gMemBcm.inFlight && !hostSharedHeld);
+    gMemBcm.stalled = false;
+    CHECK(applyMemBcmTier(0));
     // 6c. Monotonic thermalCapPercent boundary checks (89999/90000/90001/92500/95000).
     CHECK(thermalCapPercent(kThermalNone, true) == 100u);
     CHECK(thermalCapPercent(89999, false) == 100u);

@@ -2687,11 +2687,12 @@ void gpuPerfTick(uint64_t busyTicks) {
 }
 void gpuDcvsThread(void *, wait_result_t) {
     ShengGmuIo &io = gColdDevice.io;
+    const bool hiHz = (bootArg("display-hz", 0) >= 144u || bootArg("vsync", 0) >= 144u);
     const unsigned displayWakeMode = bootArg("gpu-dcvs-display-wake", SHENG_GPU_DISPLAY_WAKE_DESKTOP);
     ShengGpuDcvsConfig baseCfg = sheng_gpu_dcvs_make_config(
         bootArg("gpu-dcvs-min", 1),
-        bootArg("gpu-dcvs-active-min", 1),
-        bootArg("gpu-dcvs-idle-ms", 80),
+        bootArg("gpu-dcvs-active-min", hiHz ? 5 : 1),
+        bootArg("gpu-dcvs-idle-ms", hiHz ? 250 : 80),
         displayWakeMode != SHENG_GPU_DISPLAY_WAKE_OFF,
         bootArg("gpu-dcvs-max-c", 95),
         bootArg("gpu-dcvs-hyst-c", 5));
@@ -2712,7 +2713,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
     ShengGpuDcvsState dcvsState = {};
     unsigned hold = 0;
-    unsigned span = bootArg("gpu-dcvs-span", 3);
+    unsigned span = bootArg("gpu-dcvs-span", hiHz ? 2 : 3);
     if (span < 1) span = 1;
     if (span > kGpuSpanMax) span = kGpuSpanMax;
     const unsigned keep = span > 1 ? kGpuKeep : 1;
@@ -2722,7 +2723,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     unsigned spanAt = 0, keptAt = 0, spanActive = 0;
     uint32_t seen = 0, seenBusy = 0, seenFaint = 0, seenRing = 0, longestUs = 0, longestMHz = 0;
     uint64_t boostAbs = 0, touchEnd = 0, wakeEnd = 0, wakeAbs = 0;
-    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", 0) * 1000000, &boostAbs);
+    nanoseconds_to_absolutetime((uint64_t)bootArg("gpu-dcvs-boost-ms", hiHz ? 400 : 0) * 1000000, &boostAbs);
     nanoseconds_to_absolutetime(50000000ull, &wakeAbs);
     static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";
     const bool hidBoost = bootArg(kArgHidBoost, 0) != 0;
@@ -2748,7 +2749,7 @@ void gpuDcvsThread(void *, wait_result_t) {
     const bool dcvsMmioRptr = bootArg(kArgDcvsMmioRptr, 0) != 0;
     const bool tracePerf=bootArg("gpu-perf",0)==1;unsigned perfTick=0;
     uint64_t floorIdleSince = lastT;
-    unsigned sleepMs = 16;
+    unsigned sleepMs = hiHz ? 8 : 16;
     for (;;) {
         if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) {
             if (!wasSleeping) {
@@ -2916,10 +2917,12 @@ void gpuDcvsThread(void *, wait_result_t) {
             (sleepMs > 16 && busyNs >= 160000ull)) {
             floorIdleSince = t;
             sleepMs = sheng_gpu_dcvs_poll_ms(panelOff, false, tracePerf);
+            if (hiHz && !panelOff && !tracePerf && sleepMs == 16u) sleepMs = 8u;
         } else {
             uint64_t floorQuietNs = 0;
             absolutetime_to_nanoseconds(t - floorIdleSince, &floorQuietNs);
             sleepMs = sheng_gpu_dcvs_poll_ms(panelOff, floorQuietNs >= 500000000ull, tracePerf);
+            if (hiHz && !panelOff && !tracePerf && sleepMs == 16u) sleepMs = 8u;
         }
         if (winNs >= 10000000000ull) {
             native_gpu_dcvs[4] = (uint32_t)(winBusy * 100 / winNs);

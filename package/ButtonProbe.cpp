@@ -13,6 +13,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
+#include <mach/mach_time.h>
+#include "ShengWake.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -26,6 +28,7 @@ extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint3
 // [0] stage (1 mapped, 2 configured, 3 armed, -9 masked after an interrupt storm, other negatives: the step that failed), [1] interrupts, [2] reports, [3] pressed mask,
 // [4] power APID, [5] GPIO APID, [6] interrupts of other APIDs cleared, [7] PDC version, [8] last error, [9] spurious interrupts
 extern "C" {volatile int32_t native_buttons_stats[10];}
+extern "C" {volatile uint32_t sheng_power_chord_stats[4];}  // [0]=threshold_ms, [1]=sim_calls, [2]=chord_triggers, [3]=chord_active
 
 namespace {
 constexpr uint64_t kCore = 0xc400000, kObsrvr = 0xc440000, kChnls = 0xc500000, kIntr = 0xc4c0000, kCnfg = 0xc42d000, kPdc = 0xb220000;
@@ -42,7 +45,8 @@ Window gCore, gCnfg, gObs, gChn, gIntr, gPdc;
 br_arbiter gArb;
 int gPon = -1, gGpio = -1;
 uint32_t gApids;
-volatile uint32_t gEvents;
+volatile uint32_t gEvents, gPowerEdges;
+volatile uint64_t gSimPowerUntilAbs;
 void (*volatile gSink)(void *, uint32_t);
 // Set by sheng_buttons_sleep_check when the power key woke the system: the thread then reports neither that press nor its release.
 int gSwallowPower;
@@ -108,6 +112,7 @@ void buttonsIrq(void *) {
                 continue;
             }
             const uint32_t status = *apidReg(apid, kIrqStatus);
+            if (apid == gPon && (status & kPowerBit)) __atomic_fetch_add(&gPowerEdges, 1u, __ATOMIC_RELEASE);
             *apidReg(apid, kIrqClear) = status;
             if (status) br_write8(gChn.va, apid, kLatchedClr, (uint8_t)status);
             ours = true;
@@ -132,14 +137,20 @@ void buttonsIrq(void *) {
     thread_wakeup((event_t)&gEvents);
 }
 
-uint32_t pressed() {
+uint32_t pressed(uint32_t last, bool &valid) {
     uint8_t pon = 0, gpio = 0xff;
     uint32_t mask = 0;
-    if (!br_read8(gObs.va, &gArb, gPon, kRtSts, &pon)) {
+    valid = !br_read8(gObs.va, &gArb, gPon, kRtSts, &pon);
+    if (valid) {
         if (pon & kPowerBit) mask |= kReportPower;
         if (pon & kResinBit) mask |= kReportVolumeDown;
+    } else {
+        mask |= last & (kReportPower | kReportVolumeDown);
     }
-    if (gGpio >= 0 && !br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio) && !(gpio & kGpioBit)) mask |= kReportVolumeUp;
+    if (gGpio >= 0) {
+        if (br_read8(gObs.va, &gArb, gGpio, kRtSts, &gpio)) mask |= last & kReportVolumeUp;
+        else if (!(gpio & kGpioBit)) mask |= kReportVolumeUp;
+    }
     return mask;
 }
 
@@ -187,14 +198,36 @@ bool setup() {
 void buttonsThread(void *, wait_result_t) {
     thread_set_thread_name(current_thread(), "buttons");
     if (!setup()) return;
-    uint32_t seen = gEvents, last = 0;
+    uint32_t seen = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE), last = 0;
+    ShengPowerKey power;
+    unsigned failed = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // macOS loginwindow ignores a power button press shorter than its 350 ms debounce; hold a brief tap to 420 ms so a short press sleeps.
     uint64_t powerHoldUntil = 0, powerHoldDelta = 0;
     nanoseconds_to_absolutetime(420ull * NSEC_PER_MSEC, &powerHoldDelta);
+#else
+    ShengPowerLongPressChord chord;
+    unsigned chordArg = 1;
+    PE_parse_boot_argn("power-longpress-chord", &chordArg, sizeof chordArg);
+    const bool chordEnabled = chordArg != 0;
+    const uint64_t chordThresholdMs = chordArg >= 200 ? (uint64_t)chordArg : 350ull;
+    sheng_power_chord_stats[0] = chordEnabled ? (uint32_t)chordThresholdMs : 0u;
 #endif
     for (;;) {
-        uint32_t mask = pressed();
+        bool valid = false;
+        uint32_t edges = __atomic_exchange_n(&gPowerEdges, 0u, __ATOMIC_ACQUIRE);
+        uint32_t mask = pressed(last, valid);
+        const uint64_t simUntil = __atomic_load_n(&gSimPowerUntilAbs, __ATOMIC_ACQUIRE);
+        if (simUntil && mach_absolute_time() < simUntil) {
+            mask |= kReportPower;
+        }
+        if (!valid && ++failed <= 3) {
+            __atomic_fetch_add(&gPowerEdges, edges, __ATOMIC_RELEASE);
+            IOSleep(4);
+            continue;
+        }
+        if (valid) failed = 0;
+        else {mask &= ~(kReportPower | kReportVolumeDown); edges = 0;}
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool physicalPower = (mask & kReportPower) != 0;
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
@@ -207,6 +240,24 @@ void buttonsThread(void *, wait_result_t) {
             __atomic_store_n(&gSwallowPower, swallow, __ATOMIC_RELEASE);
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             powerHoldUntil = 0;
+#endif
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+            const bool wasChord = chord.chordActive;
+            mask = chord.update(mask, kReportPower, kReportVolumeUp, kReportVolumeDown, ns / 1000000ull, chordThresholdMs, chordEnabled);
+            if (!wasChord && chord.chordActive) sheng_power_chord_stats[2] = sheng_power_chord_stats[2] + 1;
+            sheng_power_chord_stats[3] = chord.chordActive ? 1u : 0u;
+#endif
+        } else {
+            uint64_t ns = 0;
+            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+            if (power.update((mask & kReportPower) != 0, edges, ns / 1000000ull)) mask |= kReportPower;
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+            const bool wasChord = chord.chordActive;
+            mask = chord.update(mask, kReportPower, kReportVolumeUp, kReportVolumeDown, ns / 1000000ull, chordThresholdMs, chordEnabled);
+            if (!wasChord && chord.chordActive) sheng_power_chord_stats[2] = sheng_power_chord_stats[2] + 1;
+            sheng_power_chord_stats[3] = chord.chordActive ? 1u : 0u;
 #endif
         }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
@@ -227,6 +278,10 @@ void buttonsThread(void *, wait_result_t) {
             void (*sink)(void *, uint32_t) = __atomic_load_n(&gSink, __ATOMIC_ACQUIRE);
             if (sink) {sink(gSinkContext, mask); native_buttons_stats[2] = native_buttons_stats[2] + 1;}
         }
+        if (power.down && !swallow) {
+            IOSleep(8);
+            continue;
+        }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (powerHoldUntil && (last & kReportPower) && !physicalPower) {
             assert_wait_deadline((event_t)&gEvents, THREAD_UNINT, powerHoldUntil);
@@ -236,9 +291,9 @@ void buttonsThread(void *, wait_result_t) {
 #else
         assert_wait((event_t)&gEvents, THREAD_UNINT);
 #endif
-        if (gEvents != seen) clear_wait(current_thread(), THREAD_AWAKENED);
+        if (__atomic_load_n(&gEvents, __ATOMIC_ACQUIRE) != seen) clear_wait(current_thread(), THREAD_AWAKENED);
         else thread_block(THREAD_CONTINUE_NULL);
-        seen = gEvents;
+        seen = __atomic_load_n(&gEvents, __ATOMIC_ACQUIRE);
     }
 }
 }  // namespace
@@ -289,6 +344,21 @@ extern "C" bool sheng_buttons_press(uint32_t mask, uint32_t ms) {
     sink(gSinkContext, 0);
     native_buttons_stats[2] = native_buttons_stats[2] + 2;
     return true;
+}
+
+// Unattended test helper: simulates holding the physical power button for `ms` milliseconds
+// through the real buttonsThread + ShengPowerKey + ShengPowerLongPressChord pipeline.
+extern "C" int sheng_buttons_simulate_power_hold(uint32_t ms) {
+    if (native_buttons_stats[0] != 3 || !__atomic_load_n(&gSink, __ATOMIC_ACQUIRE)) return -1;
+    if (ms < 50) ms = 50;
+    if (ms > 5000) ms = 5000;
+    sheng_power_chord_stats[1] = sheng_power_chord_stats[1] + 1;
+    uint64_t delta = 0;
+    nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta);
+    __atomic_store_n(&gSimPowerUntilAbs, mach_absolute_time() + delta, __ATOMIC_RELEASE);
+    __atomic_fetch_add(&gEvents, 1, __ATOMIC_RELEASE);
+    thread_wakeup((event_t)&gEvents);
+    return 0;
 }
 
 extern "C" void sheng_buttons_probe(void) {

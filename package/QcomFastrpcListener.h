@@ -8,10 +8,8 @@
 #include <stddef.h>
 #include "QcomFastrpcProto.h"
 
-#if defined(__APPLE__) && defined(XNU_TARGET_OS_OSX)
+#if defined(__APPLE__)
 #define QCOM_FLIS_DC __attribute__((section("__DATA,__firmware")))
-#elif defined(__APPLE__)
-#define QCOM_FLIS_DC __attribute__((section("__DATA_CONST,__const")))
 #else
 #define QCOM_FLIS_DC
 #endif

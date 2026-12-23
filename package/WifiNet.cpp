@@ -87,7 +87,7 @@ enum {
   kSsid = 1, kAuthType = 2, kCipherKey = 3, kChannel = 4, kPowerSave = 5, kTxPower = 7, kRate = 8, kBssid = 9, kScanReq = 10, kScanResult = 11,
   kCardCaps = 12, kState = 13, kPhyMode = 14, kOpMode = 15, kRssi = 16, kNoise = 17, kPower = 19, kAssociate = 20, kAssociateResult = 21,
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
-  kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kChannelsInfo = 207, kHwSupportedChannels = 254,
+  kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
   kAbortScan = 382, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
@@ -98,6 +98,7 @@ enum { kEvPowerChanged = 1, kEvSsidChanged = 2, kEvBssidChanged = 3, kEvLinkChan
 // results of an association, as the framework numbers them
 enum { kAssocPending = 0, kAssocOk = 1, kAssocFailed = 2, kAssocTimeout = 9, kAssocBadKey = 21 };
 
+#if SHENG_WIFI_ETHERNET
 // 26C5035r apple80211_join_status (548 bytes): ten 52-byte AP records, retVal/ieeeStatus/reason,
 // result at 0x214, has_result at 0x218, and joined candidate MAC at 0x21c..0x221 (+2 B pad).
 struct assoc_event27 {
@@ -108,6 +109,16 @@ struct assoc_event27 {
 static_assert(sizeof(assoc_event27) == 548 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
               __builtin_offsetof(assoc_event27, has_result) == 0x218 &&
               __builtin_offsetof(assoc_event27, join_addr) == 0x21c, "26C5035r association event");
+#else
+// 24A446 _dispatchAsyncAssocEvent (540 bytes): ten 52-byte AP records, retVal/ieeeStatus/reason,
+// result at 0x214, and has_result at 0x218; no join_addr trailer exists on iPadOS 27.0.1.
+struct assoc_event27 {
+  uint8_t attempts[10][52];
+  uint32_t reserved[2], reason, result, has_result;
+};
+static_assert(sizeof(assoc_event27) == 540 && __builtin_offsetof(assoc_event27, result) == 0x214 &&
+              __builtin_offsetof(assoc_event27, has_result) == 0x218, "24A446 association event");
+#endif
 
 // 26C5035r APPLE80211_M_BSSID_CHANGED (28 bytes): CoreWiFi CWFXPCRequestProxy validates length == 28 and reads
 // reason at offset 0x18 (2 = BSSID_CHANGE_REASON_LINK_DOWN, 3 = BSSID_CHANGE_REASON_LINK_UP_JOIN).
@@ -167,7 +178,7 @@ uint32_t gRxBatchSizes[7];   // batches of 1, 2-3, 4-7, 8-15, 16-31, 32-63 and 6
 uint32_t gTxRefused;         // frames the module's transmit queue did not take
 // log-wifi=1: the time each stage of a received frame takes on the WiFi thread (mach time units) and the order of TCP segments.
 bool gRxProfile;
-bool gHwCsum = true;
+bool gHwCsum = SHENG_WIFI_ETHERNET != 0;
 struct { uint64_t alloc, copy, input; } gRxTime;
 struct { unsigned count, kicks, cleared, longest; bool kicked; } gStall;   // input thread stalls (check_input)   // frames handed to the stack, refused ones and the last refusal
 int gAssocResult = kAssocPending;
@@ -232,7 +243,9 @@ void post_association_result() {
     assoc_event27 event{}; event.result = gAssocResult; event.has_result = 1;
     nw_wifi_status current; nw_wifi_status_get(&current);
     memcpy(event.attempts[0], current.bssid, 6);
+#if SHENG_WIFI_ETHERNET
     memcpy(event.join_addr, current.bssid, 6);
+#endif
     post_event(kEvAssocDone, &event, sizeof event);
   } else post_event(kEvAssocDone, nullptr, 0);
 }
@@ -280,6 +293,19 @@ void on_scan_done() { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); gScanC
 // A scan answered from the cache finishes after the time a short scan takes: answered at once, the daemon asks again straight away.
 thread_call_t gCachedScan;
 void cached_scan_done(thread_call_param_t, thread_call_param_t) { on_scan_done(); }
+#if !SHENG_WIFI_ETHERNET
+// 24A446 Apple80211ScanAsync (0x28631c518) unconditionally arms a 315360000 s wait for kEvScanDone
+// even when scanType == kScanTypeCached. Use gScanning == 3 for this deferred completion so it cannot
+// be mistaken for an on-air scan (1) or shorten a joined-state throttle (2).
+enum { kScanIdle = 0, kScanReal = 1, kScanThrottle = 2, kScanCachedOnly = 3 };
+thread_call_t gCachedDone;
+void cached_only_done(thread_call_param_t, thread_call_param_t) {
+  unsigned expected = kScanCachedOnly;
+  if (!__atomic_compare_exchange_n(&gScanning, &expected, kScanIdle, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) return;
+  gScanCursor = 0;
+  post_event(kEvScanDone, nullptr, 0);
+}
+#endif
 void on_connect_done(int result) {
   if (!gPower || gLinkSuppressed) {
     log(6, "wifi-net: ignore join completion after explicit disconnect: %d", result);
@@ -748,7 +774,33 @@ int apple80211(bool set, apple80211req &rq) {
       }
       { static unsigned said; if (said++ < 16) log(6, "wifi-net: scan request: scan type %u, ssid length %u, %d networks held", scanType, ssidLength, nw_wifi_bss_count()); }
       // The held results are asked for: the list is read from its start and no scan runs (none held yet: a scan, as for the other types).
-      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) { gScanCursor = 0; gResultsShown = 24; return 0; }
+      if (scanType == kScanTypeCached && nw_wifi_bss_count() > 0) {
+        gScanCursor = 0; gResultsShown = 24;
+#if !SHENG_WIFI_ETHERNET
+        // On iPadOS 27.0.1 (24A446), Apple80211ScanAsync waits indefinitely for kEvScanDone even for
+        // kScanTypeCached; post it asynchronously after this ioctl returns so the caller arms its waiter first.
+        unsigned expected = kScanIdle;
+        if (__atomic_compare_exchange_n(&gScanning, &expected, kScanCachedOnly, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+          thread_call_t tc = __atomic_load_n(&gCachedDone, __ATOMIC_ACQUIRE);
+          if (!tc) {
+            thread_call_t made = thread_call_allocate(cached_only_done, nullptr);
+            thread_call_t none = nullptr;
+            if (made && !__atomic_compare_exchange_n(&gCachedDone, &none, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+              thread_call_free(made);
+              tc = none;
+            } else tc = made;
+          }
+          if (tc) {
+            uint64_t at; clock_interval_to_deadline(20, kMillisecondScale, &at);
+            thread_call_enter_delayed(tc, at);
+          } else {
+            __atomic_store_n(&gScanning, kScanIdle, __ATOMIC_RELEASE);
+            post_event(kEvScanDone, nullptr, 0);
+          }
+        }
+#endif
+        return 0;
+      }
       // A join under way or a new link keeps the channel: off it the access point's handshake frames and the DHCP answers are missed. On
       // a settled link the scan goes on the air unless its channels were just there (WifiScanPolicy.h). Otherwise the daemon gets the
       // held results.
@@ -762,10 +814,27 @@ int apple80211(bool set, apple80211req &rq) {
       if (psThrottle || !sheng_wifi_scan_on_air(&gAir, link, now - gLinkUpMs, nw_wifi_bss_count() > 0, mhz, frequencies, now)) {
         if (!gCachedScan) gCachedScan = thread_call_allocate(cached_scan_done, nullptr);
         static unsigned answered; if (++answered <= 8 || answered % 64 == 0) log(6, "wifi-net: scan %u while joined: answered from the cache", answered);
-        gScanning = 1; gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
+#if !SHENG_WIFI_ETHERNET
+        const unsigned prev = __atomic_exchange_n(&gScanning, kScanThrottle, __ATOMIC_ACQ_REL);
+        if (prev == kScanCachedOnly) {
+          if (thread_call_t tc = __atomic_load_n(&gCachedDone, __ATOMIC_ACQUIRE)) thread_call_cancel(tc);
+        }
+#else
+        gScanning = 1;
+#endif
+        gScanCursor = 0; gResultsShown = 24; uint64_t at; clock_interval_to_deadline(2000, kMillisecondScale, &at); thread_call_enter_delayed(gCachedScan, at); return 0; }
       // (a request that meets a scan under way is merged into it by the module, and its own channels may not be visited)
+#if !SHENG_WIFI_ETHERNET
+      const unsigned prev = __atomic_exchange_n(&gScanning, kScanReal, __ATOMIC_ACQ_REL);
+      const bool merged = prev == kScanReal;
+      if (prev == kScanCachedOnly) {
+        if (thread_call_t tc = __atomic_load_n(&gCachedDone, __ATOMIC_ACQUIRE)) thread_call_cancel(tc);
+      }
+#else
       const bool merged = __atomic_load_n(&gScanning, __ATOMIC_ACQUIRE) != 0;
-      gScanning = 1; gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
+      gScanning = 1;
+#endif
+      gScanCursor = 0; gResultsShown = link == ShengWifiLinkNone ? 0 : 24;
       int result = nw_wifi_scan_frequencies(ssid && ssidLength && ssidLength <= 32 ? ssid : nullptr, ssid && ssidLength <= 32 ? ssidLength : 0,
                                             frequencies ? mhz : nullptr, frequencies);
       if (result) { __atomic_store_n(&gScanning, 0u, __ATOMIC_RELEASE); return ENETDOWN; }
@@ -779,10 +848,19 @@ int apple80211(bool set, apple80211req &rq) {
       struct Clear { assoc_parameters &p; ~Clear() { memset(&p, 0, sizeof p); } } clear{a};
       int error = copy_association(rq, a); if (error) return error;
       if (!a.ssid_length || a.ssid_length > 32 || a.key_length > 64) return EINVAL;
-      // The station accepts open networks, WPA passphrases and a 32-byte PMK.
-      // Do not silently interpret an unknown cipher as a password or an open network.
+      // The station accepts open networks, WPA/WPA2/WPA3-SAE passphrases and a 32-byte PMK.
+      // Reject a 64-byte all-hex passphrase under cipher 10 because nw_supplicant_frontend treats
+      // 64 hex digits as a pre-derived PMK rather than a literal SAE password.
+      bool saePassphrase64 = false;
+      if (a.key_cipher == 10 && a.key_length == 64) {
+        for (unsigned i = 0; i < 64; ++i) {
+          const uint8_t c = a.key[i];
+          const bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
+          if (!hex) { saePassphrase64 = true; break; }
+        }
+      }
       if (a.key_length && !((a.key_cipher == 6 && a.key_length == 32) ||
-                            (a.key_cipher == 10 && a.key_length >= 8 && a.key_length <= 63))) return EINVAL;
+                            (a.key_cipher == 10 && ((a.key_length >= 8 && a.key_length <= 63) || saePassphrase64)))) return EINVAL;
       const bool hasBssid = (a.bssid[0] | a.bssid[1] | a.bssid[2] | a.bssid[3] | a.bssid[4] | a.bssid[5]) != 0;
       const bool hasKey = a.key_length != 0 && a.key_length <= 64;
       if (!gPower) return ENETDOWN;
@@ -873,6 +951,8 @@ int apple80211(bool set, apple80211req &rq) {
     if (type == kRssi && st.state != NW_STA_UP) return ENOENT;
     const uint32_t v = static_cast<uint32_t>(type == kRssi ? static_cast<int32_t>(st.signal_dbm) : -95);
     w[0] = 1; w[1] = 1; w[2] = 0; for (int i = 3; i < 13; i++) w[i] = v; return copy_out(rq, w, 13 * 4); }
+  case kRssiBounds:   // {version, min, max, threshold}: without this, wifid leaves RSSI_THRESHOLD at 0 dBm and rejects auto-join as LowRSSI
+    w[0] = 1; w[1] = static_cast<uint32_t>(-100); w[2] = static_cast<uint32_t>(-10); w[3] = static_cast<uint32_t>(-85); return copy_out(rq, w, 16);
   case kRate: return answer_value(rq, st.state == NW_STA_UP ? st.tx_rate_100kbps / 10 : 0);
   case kMcs: return answer_value(rq, st.state == NW_STA_UP ? st.mcs : 0);
   case kTxPower: return answer_value(rq, 15);
@@ -1308,7 +1388,7 @@ extern "C" void sheng_wifi_net_start(const uint8_t mac[6]) {
   memcpy(gMac, mac, 6);
   gGrp = lck_grp_alloc_init("wifi-net", LCK_GRP_ATTR_NULL); gLock = lck_mtx_alloc_init(gGrp, LCK_ATTR_NULL);
   { uint32_t diagnostics = 0; PE_parse_boot_argn("log-wifi", &diagnostics, sizeof diagnostics); gRxProfile = diagnostics != 0; }
-  { uint32_t hwCsum = 1; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
+  { uint32_t hwCsum = SHENG_WIFI_ETHERNET != 0; PE_parse_boot_argn("wifi-hw-csum", &hwCsum, sizeof hwCsum); gHwCsum = hwCsum != 0; }
 #if SHENG_WIFI_ETHERNET
   (void)if_event_stub;
   // ShengEthernet starts with the late probes, long before the module's firmware is up; it is waited for a little all the same.

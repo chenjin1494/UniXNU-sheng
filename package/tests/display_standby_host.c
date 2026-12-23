@@ -256,6 +256,62 @@ static void test_panel_init_recovery_and_late_frame_interleavings(void)
     CHECK(sheng_disp_wait_awake_plan(SHENG_DISP_MODE_CLKGATE, SHENG_DISP_STATE_FAULTED, 1) == SHENG_DISP_WAIT_PROCEED);
 }
 
+static void test_nt36532e_refresh_rate_timing(void)
+{
+    // Official NT36532E 120 Hz compressed per-link timing:
+    // h_act=508, h_sw=2, h_bp=46, h_fp=196 -> h_tot=752, h_start=48, h_end=555
+    // v_act=2032, v_sw=2, v_bp=138, v_fp=26 -> v_tot=2198
+    struct sheng_disp_timing_regs base120;
+    memset(&base120, 0, sizeof base120);
+    base120.intf_hsync = (752u << 16) | 2u;
+    base120.intf_vsync_period = 2198u * 752u;
+    base120.intf_vsync_pw = 2u * 752u;
+    base120.intf_disp_vstart = (2u + 138u) * 752u + 48u;
+    base120.intf_disp_vend = (2198u - 26u) * 752u - 196u - 1u;
+    base120.intf_act_vstart = base120.intf_disp_vstart;
+    base120.intf_act_vend = base120.intf_disp_vstart + 2032u * 752u - 1u;
+    base120.intf_disp_hctl = (555u << 16) | 48u;
+    base120.dsi_total = ((2198u - 1u) << 16) | (752u - 1u);
+
+    struct sheng_disp_dcs_rate_cmd p;
+    memset(&p, 0, sizeof p);
+    CHECK(sheng_disp_rate_params(144u, &p) == 1 && p.b2 == 0x00u && p.b3 == 0x00u && p.htot_ref == 627u);
+    CHECK(sheng_disp_rate_params(120u, &p) == 1 && p.b2 == 0x91u && p.b3 == 0x40u && p.htot_ref == 752u);
+    CHECK(sheng_disp_rate_params(90u, &p) == 1 && p.b2 == 0x00u && p.b3 == 0x80u && p.htot_ref == 1003u);
+    CHECK(sheng_disp_rate_params(75u, &p) == 0);
+
+    struct sheng_disp_timing_regs out144;
+    memset(&out144, 0, sizeof out144);
+    CHECK(sheng_disp_compute_timing_for_hz(&base120, 144u, &out144) == 1);
+    CHECK(out144.intf_hsync == ((627u << 16) | 2u));
+    CHECK(out144.intf_vsync_period == 2198u * 627u);
+    CHECK(out144.intf_vsync_pw == 2u * 627u);
+    CHECK(out144.intf_disp_vstart == (2u + 138u) * 627u + 48u);
+    CHECK(out144.intf_disp_vend == (2198u - 26u) * 627u - 71u - 1u);
+    CHECK(out144.intf_act_vstart == (2u + 138u) * 627u + 48u);
+    CHECK(out144.intf_disp_hctl == base120.intf_disp_hctl);
+    CHECK(out144.dsi_total == (((2198u - 1u) << 16) | (627u - 1u)));
+
+    // 120 Hz round-trip returns exact baseline.
+    struct sheng_disp_timing_regs out120;
+    memset(&out120, 0, sizeof out120);
+    CHECK(sheng_disp_compute_timing_for_hz(&base120, 120u, &out120) == 1);
+    CHECK(out120.intf_hsync == base120.intf_hsync);
+    CHECK(out120.intf_vsync_period == base120.intf_vsync_period);
+    CHECK(out120.intf_disp_vend == base120.intf_disp_vend);
+    CHECK(out120.dsi_total == base120.dsi_total);
+
+    // 90 Hz increases HFP from 196 to 447 (Htotal=1003).
+    struct sheng_disp_timing_regs out90;
+    memset(&out90, 0, sizeof out90);
+    CHECK(sheng_disp_compute_timing_for_hz(&base120, 90u, &out90) == 1);
+    CHECK(out90.intf_hsync == ((1003u << 16) | 2u));
+    CHECK(out90.intf_vsync_period == 2198u * 1003u);
+    CHECK(out90.intf_disp_vend == (2198u - 26u) * 1003u - 447u - 1u);
+    CHECK(out90.dsi_total == (((2198u - 1u) << 16) | (1003u - 1u)));
+    CHECK(sheng_disp_compute_timing_for_hz(&base120, 60u, &out90) == 0);
+}
+
 int main(void)
 {
     test_ktz8866_bl_en();
@@ -264,6 +320,7 @@ int main(void)
     test_standby_fsm_and_formatter();
     test_vblank_constants();
     test_panel_init_recovery_and_late_frame_interleavings();
+    test_nt36532e_refresh_rate_timing();
     printf("display_standby_host: %u checks PASS\n", g_checks);
     return 0;
 }

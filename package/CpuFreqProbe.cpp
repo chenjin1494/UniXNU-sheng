@@ -328,13 +328,16 @@ struct MemBcmState {
     BcmInfo mc0, sh0, acv;
     bool ready;
     bool inFlight;
+    bool stalled;
     unsigned inFlightCmds;
+    uint32_t stallPolls;
     uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
     uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
     // For the mem_bcm line: the tier the load last asked for, the cap it met, the windows in which the cap won, and the votes that
     // did not complete in time or could not be sent.
     uint32_t wantTier, capTier, clamps, fails;
 };
+constexpr uint32_t kMemBcmStallDisablePolls = 8u;
 MemBcmState gMemBcm;
 
 // Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
@@ -582,7 +585,10 @@ bool memBcmTcsComplete(unsigned cmdCount) {
 void reclaimMemBcmInFlight() {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
     // The governor retains the lock until completion; never reacquire here.
-    if (!memBcmTcsComplete(gMemBcm.inFlightCmds)) return;
+    if (!memBcmTcsComplete(gMemBcm.inFlightCmds)) {
+        if (gMemBcm.stallPolls < UINT32_MAX) ++gMemBcm.stallPolls;
+        return;
+    }
     QcomRpmhWrite writes[16];
     const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
@@ -593,6 +599,10 @@ void reclaimMemBcmInFlight() {
     ++gMemBcm.sends;
     gMemBcm.inFlight = false;
     gMemBcm.inFlightCmds = 0;
+    // If shared TCS 2 stalled repeatedly before draining, stop re-entering it
+    // so boot/runtime SMMU and RPMh clients are not repeatedly starved.
+    if (gMemBcm.stallPolls >= kMemBcmStallDisablePolls) gMemBcm.stalled = true;
+    gMemBcm.stallPolls = 0;
     sm8550_apps_smmu_unlock();
 }
 
@@ -600,7 +610,7 @@ bool sendMemBcmTier(uint32_t tier) {
     if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
     if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
     reclaimMemBcmInFlight();
-    if (gMemBcm.inFlight) return false;
+    if (gMemBcm.inFlight || gMemBcm.stalled) return false;
     // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
     // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
     // ACV is SM8550 fixed perfmode BCM (BIT(3) = 8 per pinned a6xx_catalog.c / ShengGmuVotesSource.h).

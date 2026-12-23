@@ -109,10 +109,10 @@ int main(void)
     battery[0] = 2; battery[1] = 1; battery[2] = 1; battery[4] = 8750; battery[5] = 96; battery[7] = 3950000; battery[9] = 812000; battery[13] = 2950;
     battery[15] = 3200000; battery[18] = 8600000; battery[17] = 8800000; battery[16] = 37; battery[21] = 6 * 3600; battery[20] = -1;
     usb[0] = 0;
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     CHECK(sheng_battmgr_next(&b, request) == 0);  /* no cycle yet */
     sheng_battmgr_refresh(&b, 0);                  /* the first cycle reads the slow fields anyway */
-    CHECK(run_cycle(&b) == BmFields && b.cycles_done == 1);
+    CHECK(run_cycle(&b) == BmProbeOS1 && b.cycles_done == 1);
     CHECK((b.valid & (UINT64_C(1) << BmHealth)) && (b.valid & (UINT64_C(1) << BmSoh)));
     sheng_battmgr_snapshot(&b, &s);
     CHECK(s.present && !s.external && !s.charging && !s.fully_charged && !s.warn && !s.critical);
@@ -124,10 +124,10 @@ int main(void)
     /* A plain refresh skips full, design, cycles, both cell authentications, health, SOH and thermal_level_max (8 slow fields). */
     memset(asked_battery, 0, sizeof asked_battery);
     sheng_battmgr_refresh(&b, 0);
-    CHECK(run_cycle(&b) == BmFields - 8 && !asked_battery[1] && !asked_battery[5] && !asked_battery[11] && !asked_battery[16] && !asked_battery[17] && !asked_battery[18]);
+    CHECK(run_cycle(&b) == BmProbeOS1 - 8 && !asked_battery[1] && !asked_battery[5] && !asked_battery[11] && !asked_battery[16] && !asked_battery[17] && !asked_battery[18]);
     CHECK(asked_battery[13] && asked_battery[15] && asked_battery[20] && asked_battery[21] && !asked_battery[19] && !asked_battery[14]);
     sheng_battmgr_refresh(&b, 1);
-    CHECK(run_cycle(&b) == BmFields && asked_battery[1] && asked_battery[5] && asked_battery[11]);
+    CHECK(run_cycle(&b) == BmProbeOS1 && asked_battery[1] && asked_battery[5] && asked_battery[11]);
 
     /* On a PD charger, charging: 9 V at 2.6 A in, 23 W; then full. */
     battery[0] = 1; usb[0] = 1; usb[6] = 6; usb[1] = 9000000; usb[3] = -2600000; battery[9] = -2400000; battery[20] = 1800;
@@ -234,15 +234,15 @@ int main(void)
     memcpy(enabled, enable, 12);
     CHECK(sheng_battmgr_receive(&b, enabled, 24) == BmEnabled && b.enabled);
     /* A timeout on the last field ends the cycle. */
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     sheng_battmgr_refresh(&b, 1);
-    for (unsigned i = 0; i < BmFields; ++i) {CHECK(sheng_battmgr_next(&b, request) == 24); sheng_battmgr_timeout(&b);}
-    CHECK(b.cycles_done == 1 && b.timeouts == BmFields && sheng_battmgr_next(&b, request) == 0);
+    for (unsigned i = 0; i < BmProbeOS1; ++i) {CHECK(sheng_battmgr_next(&b, request) == 24); sheng_battmgr_timeout(&b);}
+    CHECK(b.cycles_done == 1 && b.timeouts == BmProbeOS1 && sheng_battmgr_next(&b, request) == 0);
     sheng_battmgr_snapshot(&b, &s);
     CHECK(!s.present && !s.external && s.percent == 0 && s.time_to_empty_min == -1);
 
     /* Keyboard attachment precedes reads, coalesces changes and survives an in-flight older state. */
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     CHECK(b.keyboard_wanted == -1 && b.keyboard_acked == -1 && b.keyboard_in_flight == -1);
     sheng_battmgr_keyboard(&b, 1);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51 && le32(request + 16) == 0xe4 && le32(request + 20) == 1);
@@ -263,7 +263,7 @@ int main(void)
     sheng_battmgr_timeout(&b); run_cycle(&b); run_cycle(&b);
 
     /* A timed-out write may have taken effect: reverting to the previous state still needs an explicit write. */
-    sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 0);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734; sheng_battmgr_keyboard(&b, 0);
     CHECK(sheng_battmgr_next(&b, request) == 24); answer(request, reply);
     CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
     run_cycle(&b); run_cycle(&b);
@@ -274,27 +274,27 @@ int main(void)
     run_cycle(&b); run_cycle(&b);
 
     /* Timeout/error retries are bounded; reads continue and the periodic refresh retries later. */
-    sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 1);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734; sheng_battmgr_keyboard(&b, 1);
     for (unsigned i = 0; i < 3; ++i) {
         CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51);
         sheng_battmgr_timeout(&b);
     }
     CHECK(b.keyboard_tries == 3 && b.keyboard_result == -60);
-    CHECK(run_cycle(&b) == BmFields && b.keyboard_acked == -1);
+    CHECK(run_cycle(&b) == BmProbeOS1 && b.keyboard_acked == -1);
     keyboard_set_result = 1;
     sheng_battmgr_refresh(&b, 0);
-    CHECK(run_cycle(&b) == BmFields - 8 + 3 && b.keyboard_tries == 3 && b.keyboard_result == 1);
+    CHECK(run_cycle(&b) == BmProbeOS1 - 8 + 3 && b.keyboard_tries == 3 && b.keyboard_result == 1);
     keyboard_set_result = 0;
     sheng_battmgr_refresh(&b, 0); run_cycle(&b); run_cycle(&b);
     CHECK(b.keyboard_acked == 1 && b.keyboard_sets == 1);
     /* Reconnection creates a fresh queue and replays the last observed physical state. */
-    sheng_battmgr_init(&b); sheng_battmgr_keyboard(&b, 1);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734; sheng_battmgr_keyboard(&b, 1);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == 0x51);
     answer(request, reply); CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
     run_cycle(&b); run_cycle(&b);
 
     /* Missing readings stay unknown; a transient failure preserves the last confirmed charger state. */
-    sheng_battmgr_init(&b); sheng_battmgr_snapshot(&b, &s);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734; sheng_battmgr_snapshot(&b, &s);
     CHECK(!s.external_known && !s.status_known && !s.charging);
     usb[0] = 1; usb[6] = 6; usb[7] = 6; battery[0] = 1;
     sheng_battmgr_refresh(&b, 0); run_cycle(&b);
@@ -320,10 +320,10 @@ int main(void)
     sheng_battmgr_snapshot(&b, &s); CHECK(s.external && s.charging);
 
     /* A computer's standard port (SDP) at 100 mA: after the cycle the limit goes up to 900 mA, once; the next cycle reads it back. */
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     usb[0] = 1; usb[6] = 1; usb[7] = 1; usb[5] = 100000; usb_set_count = 0; usb_set_result = 0;
     sheng_battmgr_refresh(&b, 1);
-    CHECK(run_cycle(&b) == BmFields && b.limit_due == 900000);
+    CHECK(run_cycle(&b) == BmProbeOS1 && b.limit_due == 900000);
     CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request + 8) == SHENG_BATTMGR_OP_USB_SET && le32(request + 16) == 5);
     CHECK(le32(request + 20) == 900000 && sheng_battmgr_next(&b, reply) == 0);  /* one in flight */
     answer(request, reply);
@@ -360,7 +360,7 @@ int main(void)
     sheng_battmgr_refresh(&b, 0);
     run_cycle(&b);
     CHECK(!b.limit_due);
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     b.sdp_limit_ua = 0;
     usb[7] = 1; usb[6] = 1; usb[5] = 100000;
     sheng_battmgr_refresh(&b, 1);
@@ -372,7 +372,7 @@ int main(void)
     board[0x8a] = 3100000; board[0x8b] = 4600000; board[0xa6] = 3139000; board[0xa7] = 4487000;
     board[0x33] = 33; board[0x18] = 0; board[0x07] = 0;
     usb[0] = 1; usb[6] = 3; usb[7] = 3; usb[1] = 4572000; usb[4] = 900000; usb[3] = 900000;
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     sheng_battmgr_refresh(&b, 1);
     run_cycle(&b);
     sheng_battmgr_snapshot(&b, &s);
@@ -460,7 +460,7 @@ int main(void)
     /* Weak 500 mA SDP net-discharge sets charging=0 while preserving external=1; PD and net-charging SDP keep charging=1. */
     board_answers = 0;
     usb_set_result = 0;
-    sheng_battmgr_init(&b);
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
     battery[0] = 1; battery[1] = 1; battery[2] = 1; battery[4] = 5000; battery[5] = 95;
     usb[0] = 1; usb[5] = 900000; usb[6] = 1; usb[7] = 1;
     battery[9] = 250000;  /* discharge-positive -> current_ma = -250 < -50 */
@@ -531,7 +531,7 @@ int main(void)
         smart_chg_mode_disable_clears = 1; smart_chg_zero_clears = 1;
         smart_chg_readback_val = 2;
         usb[0] = 1; usb[6] = 6; usb[7] = 6; battery[0] = 1; battery[4] = 9500; battery[9] = -2000000;
-        sheng_battmgr_init(&b);
+        sheng_battmgr_init(&b); b.abi = ShengAbi734;
 
         /* 1. Default limit == 0 never touches XM_PROP_SMART_CHG (0x70) even at 95 %. */
         sheng_battmgr_refresh(&b, 1); run_cycle(&b);
@@ -791,7 +791,121 @@ int main(void)
         board_answers = 0;
     }
 
-    /* SDP/CDP ICL evaluation rules:
+    /* A low USB_TYPE cannot override a PD/PPS contract. No current writes to a PD port. */
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
+    memset(board, 0, sizeof board);
+    board_answers = 1;
+    battery[0] = 1; battery[2] = 1; battery[4] = 4200; battery[9] = 253000;
+    usb[0] = 1; usb[5] = 100000; usb[6] = usb[7] = 1; board[7] = 8;
+    const uint32_t sink = (1u << 19) | (1u << 16);
+    usb_set_count = 0;
+    for (int i = 1; i <= 3; ++i) {
+        sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+        CHECK(!b.limit_due && !usb_set_count && sheng_battmgr_port(&b) == 8);
+        CHECK(sheng_battmgr_sink_type(&b, sink, 0, 0) == 8);
+        CHECK(!sheng_battmgr_sink_type(&b, sink, 1, 1));
+        CHECK(!sheng_battmgr_sink_type(&b, sink | (1u << 20), 0, 1));
+        CHECK(!sheng_battmgr_sink_type(&b, 0, 0, 1));
+        sheng_battmgr_snapshot(&b, &s);
+        CHECK(s.external && s.current_ma == -253 && s.charging == (i < 3));
+    }
+    failing_battery = 9;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    sheng_battmgr_snapshot(&b, &s); CHECK(!s.charging && s.external && b.no_gain == 3);
+    failing_battery = 0xffffffffu;
+    battery[9] = -420000;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    sheng_battmgr_snapshot(&b, &s); CHECK(s.charging && s.current_ma == 420 && !b.no_gain);
+    board[SHENG_BATTMGR_INPUT_SUSPEND] = 1; board[7] = 0;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    sheng_battmgr_snapshot(&b, &s); CHECK(!s.charging && s.charge_inhibited && !b.limit_due);
+    board[SHENG_BATTMGR_INPUT_SUSPEND] = 0;
+    board[0x8a] = 42; board[0x8b] = 0; board[0xa6] = 23; board[0xa7] = 26;
+    b.ucsi_pd = 1;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    sheng_battmgr_snapshot(&b, &s);
+    CHECK(!b.limit_due && s.percent == 42 && !s.fully_charged);
+    CHECK(sheng_battmgr_sink_type(&b, sink | (3u << 16), 0, 0) == 6);
+    b.ucsi_pd = 0;
+    usb[7] = 0; usb[6] = 3;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b);
+    CHECK(b.limit_due == 1500000);
+    /* A cable change drops a pending CDP write. A mid-cycle switch cannot mix samples. */
+    sheng_battmgr_cable_changed(&b, 1);
+    CHECK(!b.limit_due && !b.limit_tries);
+    run_cycle(&b);
+    CHECK(!b.limit_due && !usb_set_count);
+    sheng_battmgr_refresh(&b, 0);
+    CHECK(sheng_battmgr_next(&b, request) == 24);
+    answer(request, reply);
+    sheng_battmgr_cable_changed(&b, 0);
+    CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer && b.mixed_cycle);
+    const uint32_t cycles_before = b.cycles_done;
+    usb[7] = 6; usb[6] = 1;
+    run_cycle(&b);
+    CHECK(!b.mixed_cycle && !b.limit_due && !usb_set_count && b.cycles_done == cycles_before + 1);
+    usb[7] = 3; usb[6] = 3; usb[0] = 0;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); CHECK(!b.limit_due);
+    usb[0] = 1; failing_usb = 5;
+    sheng_battmgr_refresh(&b, 0); run_cycle(&b); CHECK(!b.limit_due);
+    failing_usb = 0xffffffffu;
+    battery[9] = 0; usb[7] = usb[6] = 2;
+    for (int i = 0; i < 3; ++i) {sheng_battmgr_refresh(&b, 0); run_cycle(&b);}
+    sheng_battmgr_snapshot(&b, &s); CHECK(!s.charging && s.external && !usb_set_count);
+
+    /* 0x33 USB_PROPERTY_SET firewall: PD (6), PD_PPS (8), and x1e's invalid 14 never emit 0x33 writes;
+     * oversized SDP limits (> 3.0 A) or injected PD limit_due entries are blocked and counted. */
+    sheng_battmgr_init(&b); b.abi = ShengAbi734;
+    usb_set_count = 0;
+    usb[0] = 1; usb[5] = 500000;
+    const int pd_ports[3] = {6, 8, 14};
+    for (unsigned i = 0; i < 3; ++i) {
+        usb[6] = pd_ports[i]; usb[7] = pd_ports[i];
+        sheng_battmgr_refresh(&b, 0);
+        run_cycle(&b);
+        CHECK(!b.limit_due && sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
+    }
+    b.sdp_limit_ua = 5000000u;  /* 5 A exceeds 3.0 A SDP safety cap */
+    usb[6] = 1; usb[7] = 1;
+    sheng_battmgr_refresh(&b, 0);
+    run_cycle(&b);
+    CHECK(!b.limit_due && b.usb_set_blocked == 1 && sheng_battmgr_next(&b, request) == 0 && usb_set_count == 0);
+    b.limit_port = 6;
+    b.limit_due = 5000000u;     /* injected 5 A limit on PD=6 must be blocked at send gate */
+    CHECK(sheng_battmgr_next(&b, request) == 0 && !b.limit_due && b.usb_set_blocked == 2 && usb_set_count == 0);
+
+    /* Real firmware selection, including ambiguous and missing tables. */
+    for (unsigned m = 0; m < 4; ++m) {
+        sheng_battmgr_init(&b);
+        board_answers = 1; battery[4] = 5000;
+        usb[0] = 1; usb[7] = 8; usb[6] = 1;
+        board[0x86] = board[0x9e] = (m & 1) ? 2500 : 0;
+        board[0x87] = board[0x9f] = 5000;
+        board[0x8a] = board[0xa6] = (m & 2) ? 2500000 : 42;
+        board[0x8b] = board[0xa7] = (m & 2) ? 5000000 : 1;
+        board[0x26] = 1; board[0x2a] = 0; board[0x14] = 1; board[0x18] = 0;
+        board[0x2d] = 120; board[0x33] = 33;
+        sheng_battmgr_keyboard(&b, 1);
+        run_cycle(&b); CHECK(!b.abi && b.keyboard_in_flight < 0);
+        sheng_battmgr_refresh(&b, 1); run_cycle(&b);
+        CHECK(b.abi == (m == 3 ? 0 : m));
+        if (!b.abi) {CHECK(!sheng_battmgr_next(&b, request)); continue;}
+        CHECK(sheng_battmgr_next(&b, request) == 24 && le32(request+16) == (m == 1 ? 0xdc : 0xe4));
+        put32(reply,32778); put32(reply+4,1); put32(reply+8,0x51); put32(reply+12,le32(request+16)); put32(reply+20,0);
+        CHECK(sheng_battmgr_receive(&b, reply, 24) == BmAnswer);
+        run_cycle(&b); sheng_battmgr_snapshot(&b,&s);
+        CHECK(s.gauges_valid && s.raw_mah == 5000 && s.percent == 50);
+        CHECK(b.value[BmInputSuspend] == (m == 1) && b.value[BmPdVerified] == (m == 1));
+        CHECK(b.value[BmPowerMax] == (m == 1 ? 120 : 33));
+        if (m == 1) {
+            sheng_battmgr_set_charge_limit(&b, 80); CHECK(!b.charge_limit_pct);
+            board[0x86] = 0; battery[4] = 4200;
+            sheng_battmgr_refresh(&b, 1); run_cycle(&b); sheng_battmgr_snapshot(&b,&s);
+            CHECK(!s.gauges_valid && s.percent == 42);
+        }
+    }
+
+    /* SharkyWoA bm_evaluate_sdp_cdp_icl() parity:
      * 1) BmUsbAdapter=6/7/8 (PD/DRP/PPS) never sends OP_USB_SET(5) even when BmRealType=1 (SDP) and ICL is low.
      * 2) BmRealType=3 (CDP) beats BmUsbAdapter=1 (SDP) and sets 1500 mA.
      * 3) BmRealType=6 (PD) beats BmUsbAdapter=1 (SDP) and never sends OP_USB_SET(5). */
@@ -801,7 +915,7 @@ int main(void)
         usb_set_result = 0;
         usb[0] = 1; usb[4] = 500000; usb[5] = 500000;
         usb[6] = 1; usb[7] = 6; board[0x07] = 1; /* adap=PD, real_type=SDP */
-        sheng_battmgr_init(&b);
+        sheng_battmgr_init(&b); b.abi = ShengAbi734;
         b.sdp_limit_ua = 900000u;
         sheng_battmgr_refresh(&b, 0);
         run_cycle(&b);

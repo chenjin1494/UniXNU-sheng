@@ -30,6 +30,7 @@
 #include "LidClamshell.h"
 #include "ShengPowerPolicy.h"
 #include "ShengDisplayStandby.h"
+#include "ShengWake.h"
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
@@ -50,6 +51,7 @@ extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 // The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
 extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
+extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" void sheng_als_notify_manual(int32_t nits_16_16) __attribute__((weak_import));
 extern "C" void sheng_als_notify_display(int active) __attribute__((weak_import));
 
@@ -112,6 +114,8 @@ volatile uint32_t gDisplayOff, gDisplayOn = 1;
 // 1 from the has-powered-on notification or the display coming on until then, with the display's frame count and the time.
 volatile uint32_t gWaking, gWakeFrames;
 volatile uint64_t gWakeAt;
+// Telemetry for setProperties requests (read on work loop only for IORegistry publishing).
+volatile uint32_t gSetPropsCount, gLastReqGoal, gLastReqKey;
 // The wake timer of the running service, armed by the has-powered-on notification.
 IOTimerEventSource *volatile gWakeTimer;
 uint32_t shownFrames(bool &counted) {
@@ -160,12 +164,11 @@ class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
     // What one engine is doing: reading the level + BL_EN at start, then writing LSB/MSB and gating BL_EN bit 6 on 0/non-zero transitions.
     enum Step : uint8_t {StepNone, StepReadLsb, StepReadMsb, StepReadBlEn, StepWriteBlEnPre, StepWriteLsb, StepWriteMsb, StepWriteBlEnPost};
-    struct Engine {
+    struct Engine : ShengWriteState {
         GeniI2c bus;
         Step step;
         bool started, usable, blEnValid, blEnabled;
         uint8_t lsb, blEnBase;
-        int32_t written;
         uint32_t sending;
         uint64_t deadline;
     };
@@ -173,9 +176,30 @@ class ShengBacklight : public IOService {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr;
     IOInterruptEventSource *inbox = nullptr;
-    uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0;
+    uint32_t level = 0, lastNonZeroLevel = kMaxLevel / 2, from = 0, to = 0, target = 0, attachTries = 0, wakeRestores = 0;
     uint64_t start = 0, period = 0;
-    bool irqMode = false, published = false, blEnGate = true;
+    bool irqMode = false, published = false, blEnGate = false;
+    void diagnostics() {
+        if (!published) return;
+        setProperty("ShengBlanked", __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0);
+        setProperty("ShengDisplayOn", __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE), 32);
+        setProperty("ShengWaking", __atomic_load_n(&gWaking, __ATOMIC_ACQUIRE), 32);
+        setProperty("ShengLevel", level, 32);
+        setProperty("ShengLastNonZero", lastNonZeroLevel, 32);
+        setProperty("ShengBrightnessTarget", target, 32);
+        setProperty("ShengWrittenA", (uint32_t)engine[0].written, 32);
+        setProperty("ShengWrittenB", (uint32_t)engine[1].written, 32);
+        setProperty("ShengWriteErrors", (uint32_t)native_backlight_stats[5], 32);
+        setProperty("ShengBlEnGate", blEnGate ? 1u : 0u, 32);
+        setProperty("ShengBlEnA", native_backlight_bl_en[1], 32);
+        setProperty("ShengBlEnB", native_backlight_bl_en[2], 32);
+        setProperty("ShengBlEnLiveMask", native_backlight_bl_en[5], 32);
+        setProperty("ShengSetPropsCount", __atomic_load_n(&gSetPropsCount, __ATOMIC_ACQUIRE), 32);
+        setProperty("ShengLastReqGoal", __atomic_load_n(&gLastReqGoal, __ATOMIC_ACQUIRE), 32);
+        setProperty("ShengLastReqKey", __atomic_load_n(&gLastReqKey, __ATOMIC_ACQUIRE), 32);
+        setProperty("ShengWakeRestores", wakeRestores, 32);
+        setProperty("ShengPanelOff", &native_legacy_panel_off ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0xffffffffu, 32);
+    }
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
 
@@ -185,7 +209,9 @@ class ShengBacklight : public IOService {
         if (!e.usable || geni_i2c_busy(&e.bus)) return;
         int rc = 0;
         if (!e.started) {e.step = StepReadLsb; rc = geni_i2c_start_read(&e.bus, kBrtLsb);}
-        else if (e.written != (int32_t)target) {
+        else if (!published) return;
+        else if (e.ready(target, now())) {
+            e.retryAt = 0;
             e.sending = target;
             if (e.sending > 0 && blEnGate && e.blEnValid && !e.blEnabled) {
                 e.step = StepWriteBlEnPre;
@@ -196,7 +222,13 @@ class ShengBacklight : public IOService {
             }
         }
         else {e.step = StepNone; return;}
-        if (rc) {e.step = StepNone; return;}
+        if (rc) {
+            noteFailure(i);
+            if (e.started) e.finish(false, e.sending, target, after(30));
+            else {e.started = true; e.written = -1;}
+            e.step = StepNone;
+            return;
+        }
         e.deadline = after(kStepDeadlineMs);
     }
     void noteFailure(unsigned i) {
@@ -249,14 +281,14 @@ class ShengBacklight : public IOService {
                 e.step = StepWriteLsb;
                 break;
             }
-            e.written = (int32_t)e.sending;
+            e.finish(false, e.sending, target, after(30));
             break;
         case StepWriteLsb:
             if (ok) {rc = geni_i2c_start_write(&e.bus, kBrtMsb, (uint8_t)((e.sending >> 3) & 0xff)); e.step = StepWriteMsb; break;}
-            e.written = (int32_t)e.sending;  // given up: written again with the next level asked for
+            e.finish(false, e.sending, target, after(30));
             break;
         case StepWriteMsb:
-            e.written = (int32_t)e.sending;
+            e.finish(ok, e.sending, target, ok ? 0 : after(30));
             if (ok) native_backlight_stats[2] = (int32_t)e.sending;
             if (ok && e.sending == 0 && target == 0 && blEnGate && e.blEnValid && e.blEnabled) {
                 rc = geni_i2c_start_write(&e.bus, kBlEn, sheng_ktz8866_bl_en_value(e.blEnBase, 0));
@@ -273,11 +305,22 @@ class ShengBacklight : public IOService {
         default:
             break;
         }
-        if (rc) noteFailure(i);
+        if (rc) {
+            noteFailure(i);
+            if (e.step == StepWriteBlEnPre || e.step == StepWriteLsb || e.step == StepWriteMsb) {
+                e.finish(false, e.sending, target, after(30));
+            } else if (e.step == StepReadMsb || e.step == StepReadBlEn) {
+                e.started = true;
+                if (e.step == StepReadMsb) e.written = -1;
+            }
+        }
         if (geni_i2c_busy(&e.bus)) {e.deadline = after(kStepDeadlineMs); return;}
         e.step = StepNone;
-        if (!published && engine[0].started && engine[1].started) publishFirst();
-        kick(i);
+        if (!published && engine[0].started && engine[1].started) {
+            publishFirst();
+            kick(0); kick(1);
+        } else kick(i);
+        if (published && (!ok || rc || e.written == (int32_t)target)) diagnostics();
     }
     void advance(unsigned i, uint32_t status) {
         Engine &e = engine[i];
@@ -289,8 +332,9 @@ class ShengBacklight : public IOService {
         bool busy = false;
         uint64_t soonest = UINT64_MAX;
         for (const Engine &e : engine) if (geni_i2c_busy(&e.bus)) {busy = true; if (e.deadline < soonest) soonest = e.deadline;}
-        if (!busy) {tick->cancelTimeout(); return;}
-        if (!irqMode) {tick->setTimeoutMS(kPollMs); return;}
+        for (const Engine &e : engine) if (e.retryAt && e.retryAt < soonest) soonest = e.retryAt;
+        if (soonest == UINT64_MAX) {tick->cancelTimeout(); return;}
+        if (busy && !irqMode) {tick->setTimeoutMS(kPollMs); return;}
         tick->wakeAtTime((AbsoluteTime)soonest);
     }
     // The work loop's view of the engines: what the interrupts gathered, in polling mode the status register itself, then deadlines.
@@ -304,6 +348,7 @@ class ShengBacklight : public IOService {
             }
             if (status) advance(i, status);
             Engine &e = engine[i];
+            if (!geni_i2c_busy(&e.bus) && e.retryAt && now() >= e.retryAt) kick(i);
             if (geni_i2c_busy(&e.bus) && now() >= e.deadline) {
                 const int result = geni_i2c_timeout(&e.bus);
                 native_backlight_stats[13] = (int32_t)(engine[0].bus.timeouts + engine[1].bus.timeouts);
@@ -351,12 +396,24 @@ class ShengBacklight : public IOService {
         const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0;
         if (displayOn) {
             __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+            if (self->level == 0 && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) && self->lastNonZeroLevel > 0) {
+                // CoreBrightness on iPadOS 27 may leave brightness at 0 across Off->ActiveOn;
+                // restore the last non-zero level once real compositor frames are flowing.
+                self->level = self->lastNonZeroLevel;
+                self->publish(self->level);
+                ++self->wakeRestores;
+                IOLog("sheng backlight: restored non-zero level %u on wake\n", self->level);
+            }
             if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
         }
         IOLog("sheng backlight: %s %llu ms after the wake or the display coming on, %u frames shown%s\n",
               displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - gWakeFrames,
               counted ? "" : " (no frame count)");
-        if (self->published) self->setLevel(self->level);
+        if (self->published) {
+            for (Engine &e : self->engine) if (e.failures > 3) e.resetBudget();
+            self->setLevel(self->level);
+            self->diagnostics();
+        }
     }
     // Attaching the two lines, retried while the GIC driver is not up yet; the engines keep working by polling meanwhile.
     static void attachFired(OSObject *owner, IOTimerEventSource *sender) {
@@ -410,9 +467,11 @@ class ShengBacklight : public IOService {
 #endif
     void setLevel(uint32_t value) {
         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
-        target = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+        const uint32_t next = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
                                                                 __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
                                                                 __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
+        if (next != target) for (Engine &e : engine) e.resetBudget();
+        target = next;
         kick(0); kick(1);
         armTick();
     }
@@ -429,11 +488,17 @@ class ShengBacklight : public IOService {
     // On the work loop: a fade from the level now shown to goal.
     void beginFade(uint32_t goal, uint32_t milliseconds) {
         fade->cancelTimeout();
+        if (goal > 0) lastNonZeroLevel = goal;
+        if (!__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) && goal == level && target == goal) {
+            for (Engine &e : engine) if (e.failures > 3) e.resetBudget();
+            setLevel(level);
+        }
         from = level;
         to = goal;
         start = now();
         nanoseconds_to_absolutetime((uint64_t)milliseconds * NSEC_PER_MSEC, &period);
         fadeStep(this, fade);
+        diagnostics();
     }
     static IOReturn begin(OSObject *owner, void *, void *, void *, void *) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
@@ -556,6 +621,7 @@ class ShengBacklight : public IOService {
         published = true;
         const int32_t read = native_backlight_stats[3] > 0 ? native_backlight_stats[3] : native_backlight_stats[4];
         level = to = target = read > 0 ? (uint32_t)read : kMaxLevel / 2;
+        lastNonZeroLevel = level > 0 ? level : kMaxLevel / 2;
         // CoreBrightness finds the backlight by backlight-control = true and takes it for the built-in display's only when
         // IOObjectConformsTo(service, "AppleARMBacklight") holds (CBDisplayContaineriOS findBacklight). Only for the built-in display
         // does CoreBrightness start the libEDR server (com.apple.libEDR.Notification) that QuartzCore's IOMFBServer sends to
@@ -581,6 +647,7 @@ class ShengBacklight : public IOService {
         const bool impersonated = control == 1 && gAppleClass;
         publishCalibration();
         publish(level);
+        diagnostics();
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
         // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.
@@ -604,7 +671,12 @@ public:
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
 #endif
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         uint32_t blEnArg = 1;
+#else
+        // iPadOS 27: LSB=0/MSB=0 alone verified zero glow on sheng (2026-12-18); keep BL_EN gating opt-in.
+        uint32_t blEnArg = 0;
+#endif
         PE_parse_boot_argn("backlight-bl-en", &blEnArg, sizeof blEnArg);
         blEnGate = (blEnArg != 0);
         native_backlight_bl_en[0] = blEnGate ? 1u : 0u;
@@ -680,24 +752,32 @@ public:
         // iPadOS 27 sends signed 16.16 nits and ramps them itself (zero or less is the display going dark); iPadOS 17 sends a level and a
         // fade period in 16.16 seconds.
         uint32_t goal;
+        uint32_t keyTag = 3u;
         uint64_t milliseconds = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
             const int32_t requestedNits = (int32_t)nits->unsigned32BitValue();
             goal = levelForNits(requestedNits);
             if (&sheng_als_notify_manual && requestedNits > 0) sheng_als_notify_manual(requestedNits);
+            keyTag = 1u;
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
             if (milliseconds > 5000) milliseconds = 5000;
+            keyTag = 2u;
             if (&sheng_als_notify_manual && goal > 0) {
                 sheng_als_notify_manual((int32_t)(((uint64_t)milliNitsForLevel(goal) << 16) / 1000u));
             }
         } else {
+            __atomic_fetch_add(&gSetPropsCount, 1u, __ATOMIC_RELAXED);
+            __atomic_store_n(&gLastReqKey, keyTag, __ATOMIC_RELEASE);
             return kIOReturnSuccess;
         }
         bump(1);
+        __atomic_fetch_add(&gSetPropsCount, 1u, __ATOMIC_RELAXED);
+        __atomic_store_n(&gLastReqKey, keyTag, __ATOMIC_RELEASE);
+        __atomic_store_n(&gLastReqGoal, goal, __ATOMIC_RELEASE);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;
         // Handed to the work loop without waiting for it (a runAction here blocks backboardd's brightness thread on the work loop's
@@ -854,19 +934,19 @@ extern "C" void sheng_backlight_lid(bool closed) {
 extern "C" void sheng_backlight_display(bool on) {
     if (!on) {
         __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
-        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
         __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
         if (&sheng_als_notify_display) sheng_als_notify_display(0);
+        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
         IOLog("sheng backlight: display off, panel dark\n");
         if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
         return;
     }
-    if (__atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&gDisplayOn, 1u, __ATOMIC_ACQ_REL) || !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
+    __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+    if (!__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gWaking, 1u, __ATOMIC_ACQ_REL)) return;
     bool counted = false;
     gWakeFrames = shownFrames(counted);
     gWakeAt = mach_absolute_time();
-    __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
     IOLog("sheng backlight: display on, panel waits for its frames\n");
     if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
     else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);

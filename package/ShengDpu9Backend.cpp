@@ -26,6 +26,7 @@
 #include "dpu/Sm8550Dpu9Sync.h"
 
 extern "C" bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
+extern "C" int sheng_display_set_refresh_rate(uint32_t hz) __attribute__((weak_import));
 
 #ifndef SHENG_DPU9_HOST_TEST
 #include <IOKit/IOLib.h>
@@ -52,7 +53,7 @@ constexpr uint32_t kDsiDmaSchedCtrl  = 0x0100u;
 
 // NT36532E video-mode vertical timing constants (vertical sync + back porch).
 constexpr uint32_t kNt36532eVpw = 2u;
-constexpr uint32_t kNt36532eVbp = 14u;
+constexpr uint32_t kNt36532eVbp = 138u;
 
 // SM8550 DPU 9.0 / MDSS UBWC 4.0 register offsets & bitfields (aligned with
 // ianchb/sm8550-mainline: drivers/gpu/drm/msm/registers/display/mdss.xml,
@@ -742,6 +743,12 @@ static bool dpu9SetRefreshRate(void *ctx, uint32_t hz) {
     auto *st = static_cast<Dpu9State *>(ctx);
     if (!st || !st->started) return false;
     if (hz != 60u && hz != 90u && hz != 120u && hz != 144u) return false;
+#ifndef SHENG_DPU9_HOST_TEST
+    if ((hz == 90u || hz == 120u || hz == 144u) && &sheng_display_set_refresh_rate != nullptr) {
+        const int rc = sheng_display_set_refresh_rate(hz);
+        if (rc != 0) return false;
+    }
+#endif
     st->refreshHz = hz;
     return true;
 }

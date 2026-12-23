@@ -77,6 +77,10 @@ int main() {
     assert(ops->present(ops->context, layers, 2u, false, &hint));
     assert(hint > 1000u && gDpu9.fullPrograms == 1u && gDpu9.fastFlips == 0u);
     assert(ops->scanoutBusy(ops->context, layers[0].surface.first));
+    // SM8550 DPU 9.0 CTL_ACTIVE_CFG: full program must set CTL_FLUSH_MASK_CTL (BIT(17)) and BORDER_OUT (BIT(24)).
+    assert((mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] & kCtlFlushCtl) == kCtlFlushCtl);
+    assert((mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlLayer0] & kCtlMixerBorderOut) == kCtlMixerBorderOut);
+    assert((mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlLayer0 + 4u] & kCtlMixerBorderOut) == kCtlMixerBorderOut);
 
     // Pending flush prevents early latch; clearing CTL_FLUSH latches and updates activeScanoutKeys.
     uint64_t confirm = 0u;
@@ -91,6 +95,7 @@ int main() {
     layers[0].iova = 0x14000000u;
     assert(ops->present(ops->context, layers, 2u, true, &hint));
     assert(gDpu9.fastFlips == 1u && gDpu9.fullPrograms == 1u);
+    assert((mock.mdp[sm8550_dpu9::ctlBase(0u) + sm8550_dpu9::kCtlFlush] & kCtlFlushCtl) == kCtlFlushCtl);
 
     // 3. Scaled NV12 video layer with CSC10 + QSEED4 v3.2.
     native_dpu::LayerDesc vid{};

@@ -895,20 +895,34 @@ int hwRailSet(void *ctx, uint32_t mv, uint32_t enable) {
     FpHw *hw = static_cast<FpHw *>(ctx);
     if (!hw->railFound || !hw->rsc.va) return -1;
     AppsSmmuLock tcsOwner; // TCS 2 is shared with audio/USB RPMh active requests
-    auto send = [&](uint32_t address, uint32_t value) {
+    if (!tcsOwner.ready()) return -1;
+    auto tcsDone = [&](unsigned tcs) -> bool {
+        const uint32_t tcsBit = 1u << tcs;
+        if (rd32(hw->rsc.va, 0xd00 + hw->layout.irq_status) & tcsBit) return true;
+        const uint32_t base = hw->layout.tcs_stride * tcs;
+        if (!(rd32(hw->rsc.va, 0xd00 + base + hw->layout.status) & 1u)) return false;
+        return (rd32(hw->rsc.va, 0xd00 + base + hw->layout.cmd_data + 4u) & (1u << 16)) != 0;
+    };
+    auto send = [&](uint32_t address, uint32_t value) -> bool {
         QcomRpmhWrite writes[16];
         const unsigned n = qcom_rpmh_active_request(&hw->layout, 2, &address, &value, 1, writes, 16);
+        if (!n) return false;
         for (unsigned i = 0; i < n; ++i) wr32(hw->rsc.va, 0xd00 + writes[i].offset, writes[i].value);
-        IOSleep(2);
+        bool done = false;
+        for (unsigned i = 0; i < 100 && !done; ++i) {
+            done = tcsDone(2);
+            if (!done) IOSleep(1);
+        }
+        if (!done) return false;
         const unsigned m = qcom_rpmh_finish(&hw->layout, 2, writes, 16);
         for (unsigned i = 0; i < m; ++i) wr32(hw->rsc.va, 0xd00 + writes[i].offset, writes[i].value);
+        return true;
     };
     if (enable) {
-        send(hw->rail.address + 8, SHENG_FP_SUPPLY_MODE);
-        send(hw->rail.address, mv);
-        send(hw->rail.address + 4, 1);
+        if (!send(hw->rail.address + 8, SHENG_FP_SUPPLY_MODE) || !send(hw->rail.address, mv) ||
+            !send(hw->rail.address + 4, 1)) return -1;
     } else {
-        send(hw->rail.address + 4, 0);
+        if (!send(hw->rail.address + 4, 0)) return -1;
     }
     return 0;
 }
