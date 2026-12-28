@@ -2298,15 +2298,16 @@ static int d0HidBoostTest() {
     };
 
     // 1. Desktop touchpad/keyboard click (!active_gpu_render, AUTO, nominal):
-    //    d0 sits at 768 MHz before the 200 ms bright_quiet hold, lifts to >= 75% of 2016 MHz (1536 MHz)
-    //    during 1 s HID boost, and settles to 307.2 MHz under Wave B1 bright_save after boost expires.
+    //    d0 sits at 768 MHz (bright_save defaults to 0 per PR #249), lifts to >= 75% of 2016 MHz (1536 MHz)
+    //    during 1 s HID boost, and settles back to the 768 MHz E-floor after boost expires.
     setup();
     auto r = runIdleWithClick(true, 10, 150);
     CHECK(r[0] == 768000);
     CHECK(r[3] == 1u);
     CHECK(r[1] == 1536000); // lowest LUT step >= 75% of 2016 MHz (1512 MHz)
     CHECK(r[2] == 2803200);
-    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 307200);
+    CHECK(field(lineFor(snapshot(), "version="), "bright_save") == 0);
+    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 768000);
 
     // 2. Desktop touchscreen tap also lifts d0 to 1536 MHz.
     setup();

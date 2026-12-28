@@ -40,6 +40,21 @@ struct sheng_aks_diag {
     int32_t last_user_rc[SHENG_AKS_DIAG_SELECTORS];
     uint32_t ring_seq;
     struct sheng_aks_ring_entry ring[SHENG_AKS_DIAG_RING];
+    uint32_t acm_stage;
+    uint32_t acm_opens;
+    uint32_t acm_calls;
+    uint32_t acm_contexts;
+    uint32_t acm_last_op;
+    int32_t acm_last_rc;
+    uint32_t acm_note_verified;
+    uint32_t acm_clear_verified;
+    uint32_t kb_enabled;
+    uint32_t kb_has_passcode;
+    uint32_t kb_locked;
+    uint32_t kb_sls;
+    uint32_t kb_failed;
+    uint32_t kb_blocked;
+    uint32_t kb_epoch;
 };
 
 static inline void sheng_aks_diag_puts(char *out, size_t limit, size_t *at, const char *s)
@@ -184,6 +199,38 @@ static inline size_t sheng_aks_diag_text(
     }
     if (!any_ring) {
         sheng_aks_diag_puts(out, limit, &at, " none");
+    }
+    if (d->acm_stage || d->acm_opens || d->acm_calls) {
+        sheng_aks_diag_puts(out, limit, &at, "\nacm: stage=");
+        sheng_aks_diag_putu(out, limit, &at, d->acm_stage);
+        sheng_aks_diag_puts(out, limit, &at, " opens=");
+        sheng_aks_diag_putu(out, limit, &at, d->acm_opens);
+        sheng_aks_diag_puts(out, limit, &at, " calls=");
+        sheng_aks_diag_putu(out, limit, &at, d->acm_calls);
+        sheng_aks_diag_puts(out, limit, &at, " contexts=");
+        sheng_aks_diag_putu(out, limit, &at, d->acm_contexts);
+        sheng_aks_diag_puts(out, limit, &at, " last_op=");
+        sheng_aks_diag_putx(out, limit, &at, d->acm_last_op);
+        sheng_aks_diag_puts(out, limit, &at, " last_rc=");
+        sheng_aks_diag_puti(out, limit, &at, d->acm_last_rc);
+        sheng_aks_diag_puts(out, limit, &at, " verified=");
+        sheng_aks_diag_putu(out, limit, &at, d->acm_note_verified);
+        sheng_aks_diag_puts(out, limit, &at, " cleared=");
+        sheng_aks_diag_putu(out, limit, &at, d->acm_clear_verified);
+    }
+    if (d->kb_enabled || d->kb_has_passcode || d->kb_locked) {
+        sheng_aks_diag_puts(out, limit, &at, "\nkeybag: has_passcode=");
+        sheng_aks_diag_putu(out, limit, &at, d->kb_has_passcode);
+        sheng_aks_diag_puts(out, limit, &at, " locked=");
+        sheng_aks_diag_putu(out, limit, &at, d->kb_locked);
+        sheng_aks_diag_puts(out, limit, &at, " sls=");
+        sheng_aks_diag_putu(out, limit, &at, d->kb_sls);
+        sheng_aks_diag_puts(out, limit, &at, " failed=");
+        sheng_aks_diag_putu(out, limit, &at, d->kb_failed);
+        sheng_aks_diag_puts(out, limit, &at, " blocked=");
+        sheng_aks_diag_putu(out, limit, &at, d->kb_blocked);
+        sheng_aks_diag_puts(out, limit, &at, " epoch=");
+        sheng_aks_diag_putu(out, limit, &at, d->kb_epoch);
     }
 
     if (at == 0 || out[at - 1] != '\n') {

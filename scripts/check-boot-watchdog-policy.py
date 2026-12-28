@@ -35,7 +35,7 @@ struct write_args {int fd;user_addr_t cbuf;size_t nbyte;};
 struct fchown_args {int fd,uid,gid;};struct fchmod_args {int fd,mode;};
 struct unlink_args {user_addr_t path;};struct fsync_args {int fd;};struct fstat64_args {int fd;user_addr_t ub;};struct close_args {int fd;};
 static char jobs[200];static int enabled,calls,opens,closes,md_error,open_error,short_write,chown_error,bad_owner,close_error,marker_exists;
-static unsigned char written_data[8192];static size_t written_size;
+static unsigned char written_data[10240];static size_t written_size;
 static int setup_arg,reset_arg,lite_arg,unlink_error,unlinks;static char unlinked[2][128];static char enable_arg[200];
 static int PE_parse_boot_argn(const char *key,void *out,int n){if(!strcmp(key,"lite")){assert(n==4);memcpy(out,&lite_arg,4);return lite_arg!=0;}if(!strcmp(key,"setup")){assert(n==4);memcpy(out,&setup_arg,4);return setup_arg!=0;}if(!strcmp(key,"data-reset")){assert(n==4);memcpy(out,&reset_arg,4);return reset_arg!=0;}if(!strcmp(key,"disable-jobs")){assert(n==200);memcpy(out,jobs,200);return jobs[0]!=0;}if(!strcmp(key,"enable-jobs")){assert(n==200);memcpy(out,enable_arg,200);return enable_arg[0]!=0;}assert(!strcmp(key,"disable-watchdogd")&&n==4);memcpy(out,&enabled,4);return enabled!=0;}
 static int copyout(const void *s,uintptr_t d,size_t n){++calls;memcpy((void *)d,s,n);return 0;}
@@ -70,8 +70,21 @@ int main(void){
  reset();bad_owner=1;assert(run()==EINVAL&&closes==1&&opens==1);
  reset();close_error=EIO;assert(run()==EIO&&closes==1&&opens==1);
  reset();marker_exists=1;assert(!run()&&opens==2&&closes==1);
- /* lite=1 adds the built-in jobs, with or without other options. */
- reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&written_size<sizeof(written_data));
+ /* lite=1 adds the built-in jobs, with or without other options; amsengagementd & siriactionsd stay enabled, adid & fairplayd.A2 stay disabled. */
+ reset();enabled=0;lite_arg=1;assert(!run()&&strstr((char*)written_data,"<key>com.apple.photoanalysisd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.adid</key><true/>")&&strstr((char*)written_data,"<key>com.apple.fairplayd.A2</key><true/>")&&!strstr((char*)written_data,"watchdogd")&&!strstr((char*)written_data,"com.apple.siriactionsd")&&!strstr((char*)written_data,"com.apple.amsengagementd")&&!strstr((char*)written_data,"com.apple.familycircled")&&!strstr((char*)written_data,"backboardd")&&!strstr((char*)written_data,"SpringBoard")&&!strstr((char*)written_data,"WidgetRenderer")&&!strstr((char*)written_data,"installd")&&!strstr((char*)written_data,"com.apple.lsd")&&!strstr((char*)written_data,"trustd")&&!strstr((char*)written_data,"iconservicesagent")&&!strstr((char*)written_data,"runningboardd")&&!strstr((char*)written_data,"mediaserverd")&&!strstr((char*)written_data,"audiomxd")&&written_size<sizeof(written_data));
+ /* Verify verified iPadOS 27 (24C101) lite_jobs additions (including exact LaunchDaemon label com.apple.filesystems.fskitd) and Phase 2 builtin boot-args (iPadOS only). */
+ assert(strstr((char*)written_data,"<key>com.apple.dasd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.chronod</key><true/>")&&strstr((char*)written_data,"<key>com.apple.corespotlightservice</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spotlightknowledged</key><true/>")&&strstr((char*)written_data,"<key>com.apple.spotlightknowledged.updater</key><true/>")&&strstr((char*)written_data,"<key>com.apple.searchd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.suggestd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.intelligenceplatformd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.generativeexperiencesd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.proactiveeventtrackerd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.biomed</key><true/>")&&strstr((char*)written_data,"<key>com.apple.filesystems.fskitd</key><true/>")&&!strstr((char*)written_data,"<key>com.apple.fskitd</key>"));
+ assert(sizeof(PE_builtin_boot_args)<1024);
+ assert(strstr(PE_builtin_boot_args,"armcpu-idle-latency-us=20")&&strstr(PE_builtin_boot_args,"gpu-dcvs-active-min=4")&&strstr(PE_builtin_boot_args,"gpu-dcvs-span=2")&&strstr(PE_builtin_boot_args,"gpu-dcvs-idle-ms=250")&&strstr(PE_builtin_boot_args,"gpu-dcvs-boost-ms=300")&&strstr(PE_builtin_boot_args,"gpu-async-bo-free=1"));
+ assert(!strstr(PE_builtin_boot_args,"gpu-dcvs-active-min=3")&&!strstr(PE_builtin_boot_args,"ca-free-wakeup=1")&&!strstr(PE_builtin_boot_args,"gpu-ifpc=1")&&!strstr(PE_builtin_boot_args,"gpu-acd=1")&&!strstr(PE_builtin_boot_args,"gpu-preempt=2")&&!strstr(PE_builtin_boot_args,"armcpu-psci-idle")&&!strstr(PE_builtin_boot_args,"touch-split=1")&&!strstr(PE_builtin_boot_args,"native-ufs-wait=2"));
+ /* enable-jobs overrides a lite_jobs / lite=2 entry cleanly without emitting duplicate <key> entries. */
+ reset();enabled=0;lite_arg=1;strcpy(enable_arg,"com.apple.identityservicesd,com.apple.filesystems.fskitd,com.openssh.sshd");assert(!run()&&!strstr((char*)written_data,"<key>com.apple.identityservicesd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.identityservicesd</key><false/>")&&!strstr((char*)written_data,"<key>com.apple.filesystems.fskitd</key><true/>")&&strstr((char*)written_data,"<key>com.apple.filesystems.fskitd</key><false/>")&&strstr((char*)written_data,"<key>com.openssh.sshd</key><false/>"));
+ reset();enabled=0;lite_arg=2;strcpy(enable_arg,"com.apple.iconservices.iconservicesagent");assert(!run()&&!strstr((char*)written_data,"<key>com.apple.iconservices.iconservicesagent</key><true/>")&&strstr((char*)written_data,"<key>com.apple.iconservices.iconservicesagent</key><false/>"));
+ /* Full iPadOS lite=2 + maximum legal disable-jobs + enable-jobs still fits cleanly inside policy[8192]. */
+ reset();lite_arg=2;
+ for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}
+ jobs[199]=0;enable_arg[199]=0;
+ assert(!run()&&written_size>2048&&written_size<sizeof(policy)&&!strcmp((char*)written_data+written_size-strlen(policy_tail),policy_tail));
  reset();lite_arg=1;strcpy(jobs,"com.apple.locationd");assert(!run()&&strstr((char*)written_data,"watchdogd")&&strstr((char*)written_data,"com.apple.eyereliefd"));
  /* Compare the complete sch3 and sch4 policy bytes, including the default camera job. */
  reset();lite_arg=1;strcpy(jobs,"com.apple.cameracaptured");assert(!run());
@@ -111,7 +124,10 @@ int main(void){
  /* Explicit enable-jobs overrides a default disabled job without duplicate keys. */
  reset();strcpy(jobs,"com.apple.CSCSupportd");strcpy(enable_arg,"com.apple.ReportMemoryException,com.openssh.sshd");
  assert(!run()&&!strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><true/>")&&strstr((char*)written_data,"<key>com.apple.ReportMemoryException</key><false/>"));
- /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[6144] with intact XML tail. */
+ /* macOS lite=1 keeps com.apple.filesystems.fskitd enabled (external USB FSKit mounts) and does not inject iPadOS GPU DCVS overrides. */
+ reset();enabled=0;lite_arg=1;assert(!run()&&!strstr((char*)written_data,"com.apple.filesystems.fskitd"));
+ assert(sizeof(PE_builtin_boot_args)<1024&&!strstr(PE_builtin_boot_args,"gpu-dcvs-active-min=4")&&!strstr(PE_builtin_boot_args,"gpu-dcvs-span=2"));
+ /* Full lite=2 + maximum legal disable-jobs + enable-jobs fits cleanly in policy[8192] with intact XML tail. */
  reset();lite_arg=2;
  for(unsigned i=0;i<199;++i){jobs[i]=(i&1)?',':(char)('a'+(i/2)%26);enable_arg[i]=(i&1)?',':(char)('A'+(i/2)%26);}
  jobs[199]=0;enable_arg[199]=0;

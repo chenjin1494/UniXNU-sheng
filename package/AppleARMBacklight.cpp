@@ -31,10 +31,8 @@
 #include "LidClamshell.h"
 #include "ShengPowerPolicy.h"
 #include "ShengDisplayStandby.h"
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 
 // [0] stage (1 mapped, 2 engines ready, 3 published, 4 published as AppleARMBacklight, negative: the step that failed), [1] brightness requests, [2] last level written,
 // [3] level read back from engine a at start, [4] from engine b, [5] transfer errors, [6] last M_IRQ status of a failed transfer,
@@ -51,6 +49,7 @@ extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
 extern "C" void sheng_als_notify_manual(int32_t nits_16_16) __attribute__((weak_import));
 extern "C" void sheng_als_notify_display(int active) __attribute__((weak_import));
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_imu_notify_display(int) {}
 extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen);
 // Hidden weak defaults satisfy static arm64e kernel links (and iPadOS builds without ShengSleep/GopFramebuffer
 // wake hooks) without emitting chained-fixup imports; strong external definitions override them automatically.
@@ -83,14 +82,8 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb 
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 // Match SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047 over KTZ8866 hardware exponential mode
 // BLED_MAP=0, 1.003040572^code): 0% slider stays dim-readable at DBV 100 (~1.355 nits) instead of turning BL_EN off.
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr uint32_t kMinNits = 1, kMinMilliNits = 1355, kMinLevel = 100;
 constexpr uint32_t kMidNits = 114, kMaxNits = 500, kMaxLevel = 2047;
-#else
-constexpr uint32_t kMinNits = 2;
-constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
-#endif
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #ifdef __APPLE__
 #define SHENG_BL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
 #else
@@ -106,7 +99,6 @@ static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
     0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,  // DBV 1560, 1682, 1804, 1925
     (int32_t)(kMaxNits << 16),                       // DBV 2047 (500 nits)
 };
-#endif
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -165,6 +157,7 @@ void scheduleLidTimer() {
 }
 void notifyAlsDisplayLocked(int active) {
     if (&sheng_als_notify_display) sheng_als_notify_display(active);
+    if (&sheng_imu_notify_display) sheng_imu_notify_display(active);
 }
 void armWakeForGenLocked(uint32_t wakeGen) {
     gWakeAt = mach_absolute_time();
@@ -540,7 +533,6 @@ class ShengBacklight : public IOService {
         self->service();
     }
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // The system sleeps (platform sleep): the work loop writes the level shown again, dark, as for the lid. It has woken: the panel stays
     // dark until the display shows frames again (wakeFired). Returning at once with the notification's returnValue left 0 acknowledges
     // it; the timers carry the change, so this never waits.
@@ -568,7 +560,6 @@ class ShengBacklight : public IOService {
         }
         return kIOReturnSuccess;
     }
-#endif
     void setLevel(uint32_t value) {
         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
         const bool dark = lid_backlight_dark(
@@ -617,13 +608,7 @@ class ShengBacklight : public IOService {
     void publish(uint32_t value) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
-        OSNumber *minMilli = OSNumber::withNumber(
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            kMinMilliNits
-#else
-            kMinNits * 1000ULL
-#endif
-            , 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
+        OSNumber *minMilli = OSNumber::withNumber(kMinMilliNits, 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
         OSNumber *currentMilli = OSNumber::withNumber(milliNitsForLevel(value), 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
@@ -641,7 +626,6 @@ class ShengBacklight : public IOService {
     // product luminances from their own properties, not from the calibration dictionary: at zero the table rescales to infinity and every
     // slider position means the maximum.
     void publishCalibration() {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (OSData *marketing = OSData::withBytes(kMacMarketingTable, sizeof kMacMarketingTable)) {
             setProperty("backlight-marketing-table", marketing);
             marketing->release();
@@ -651,18 +635,6 @@ class ShengBacklight : public IOService {
             setProperty("LmaxProduct", value);
             value->release();
         }
-#else
-        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
-        if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
-            setProperty("backlight-marketing-table", marketing);
-            marketing->release();
-        }
-        // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct take a number as it is; as data they would be read as a float.
-        if (OSData *value = OSData::withBytes(&table[2], sizeof table[2])) {
-            setProperty("LmaxProduct", value);
-            value->release();
-        }
-#endif
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
             if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
@@ -673,14 +645,9 @@ class ShengBacklight : public IOService {
         OSDictionary *calibration = OSDictionary::withCapacity(6);
         if (!calibration) return;
         const struct {const char *key; uint32_t nits;} fields[] = {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             {"lMinProduct", (uint32_t)kMacMarketingTable[0]}, {"lMidProduct", (uint32_t)kMacMarketingTable[12]},
             {"lMaxProduct", (uint32_t)kMacMarketingTable[16]}, {"lMinPanel", (uint32_t)kMacMarketingTable[0]},
             {"lMidPanel", (uint32_t)kMacMarketingTable[12]}, {"lMaxPanel", (uint32_t)kMacMarketingTable[16]}
-#else
-            {"lMinProduct", kMinNits << 16}, {"lMidProduct", kMidNits << 16}, {"lMaxProduct", kMaxNits << 16},
-            {"lMinPanel", kMinNits << 16}, {"lMidPanel", kMidNits << 16}, {"lMaxPanel", kMaxNits << 16}
-#endif
         };
         for (const auto &field : fields) {
             if (OSNumber *number = OSNumber::withNumber(field.nits, 32)) {
@@ -780,9 +747,7 @@ public:
             loop->addEventSource(request) || loop->addEventSource(lid) || loop->addEventSource(wake)) return false;
         gLidTimer = lid;
         gWakeTimer = wake;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
-#endif
         uint32_t blEnArg = 1;
         PE_parse_boot_argn("backlight-bl-en", &blEnArg, sizeof blEnArg);
         blEnGate = (blEnArg != 0);
@@ -812,7 +777,6 @@ public:
     // current_ratio(code) = 1.003040572^code / 500, so nits(code) = 500 * current_ratio = 1.003040572^code.
     // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
     static uint32_t milliNitsForLevel(uint32_t value) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (value == 0) return 0;
         if (value <= kMinLevel) return kMinMilliNits;
         if (value >= kMaxLevel) return kMaxNits * 1000;
@@ -826,13 +790,9 @@ public:
         }
         const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
         return milli < kMinMilliNits ? kMinMilliNits : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
-#else
-        return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
-#endif
     }
-    // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
+    // Signed 16.16 nits. Inverts the KTZ8866 exponential curve so physical luminance tracks requested nits on both macOS and iPadOS.
     static uint32_t levelForNits(int32_t fixed) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Display-off / sleep / lid-closed still send 0 (via lid_backlight_dark). Any positive request maps onto
         // [kMinLevel..kMaxLevel] (DBV 100..2047) so slider bar 0 (kMacMarketingTable[0] = 1.355 nits) stays dim-readable.
         if (fixed <= 0) return 0;
@@ -846,12 +806,6 @@ public:
             else high = middle - 1;
         }
         return low;
-#else
-        if (fixed <= 0) return 0;
-        const uint64_t scale = (uint64_t)kMaxNits << 16;
-        const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
-        return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
-#endif
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);

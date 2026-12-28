@@ -11,6 +11,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import struct
 import subprocess
 import sys
@@ -26,8 +27,8 @@ if PAGE_SIZE not in (4096, 16384):
 # gen-board-abi.py writes from the symbols of the macOS collection.
 BUILD = os.environ.get('UNIXNU_IPSW_BUILD') or '24A446'
 MACOS = os.environ.get('UNIXNU_XNU_TARGET') == 'macosx'
-if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (BUILD, MACOS) not in (('24A446', False), ('26C5035r', True)):
-    raise SystemExit('This Legacy display builder supports arm64e iPadOS 27 (24A446) and macOS 27.3 (26C5035r).')
+if ARCH != 'arm64e' or IOS_VERSION.split('.')[0] != '27' or (BUILD, MACOS) not in (('24A446', False), ('24C101', False), ('26C5035r', True)):
+    raise SystemExit('This Legacy display builder supports arm64e iPadOS 27 (24A446/24C101) and macOS 27.3 (26C5035r).')
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'build/native-legacy-display'
 OUT.mkdir(parents=True, exist_ok=True)
@@ -274,7 +275,18 @@ undefined = {n for n, _, k in symbols if k == 1 and 'IOMobileFramebufferLegacy' 
 require(undefined <= set(bindings), 'Every original-class import is bound: ' + ', '.join(sorted(undefined - set(bindings))))
 
 sdk = run(['xcrun', '--sdk', 'iphoneos', '--show-sdk-path'], text=True).strip()
-llvm = Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+def _find_llvm_bin():
+    found = shutil.which('llvm-objcopy')
+    if found:
+        return Path(found).resolve().parent
+    for candidate in ('/opt/local/libexec/llvm-23/bin', '/opt/homebrew/opt/llvm/bin', '/usr/local/opt/llvm/bin'):
+        if (Path(candidate) / 'llvm-objcopy').is_file():
+            return Path(candidate)
+    if shutil.which('brew'):
+        return Path(run(['brew', '--prefix', 'llvm'], text=True).strip()) / 'bin'
+    raise SystemExit('llvm-objcopy not found (install LLVM via MacPorts or Homebrew)')
+
+llvm = _find_llvm_bin()
 late = OUT / 'NativeLegacyDisplay.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeLegacyDisplay.cpp', obj, late])
 
@@ -407,24 +419,39 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
-''' + ('''// Fixture omits planar IOSurface getters; strong zero/null fallbacks keep static arm64e links free of chained-fixup imports.
-extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}
-extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}
-extern "C" uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t) {return 0;}
-extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {return 0;}
-extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}
-extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}
-extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}
-''' if '_native_legacy_surface_plane_offset' not in abi['bindings'] else ''))
+''' + '\n'.join(
+    decl for sym, decl in (
+        ('_native_legacy_surface_plane_offset', 'extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}'),
+        ('_native_legacy_surface_plane_stride', 'extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}'),
+        ('_native_legacy_surface_plane_width', 'extern "C" uint64_t native_legacy_surface_plane_width(OSObject *,uint32_t) {return 0;}'),
+        ('_native_legacy_surface_plane_height', 'extern "C" uint64_t native_legacy_surface_plane_height(OSObject *,uint32_t) {return 0;}'),
+        ('_native_legacy_surface_plane_element', 'extern "C" uint64_t native_legacy_surface_plane_element(OSObject *,uint32_t) {return 0;}'),
+        ('_native_legacy_surface_plane_size', 'extern "C" uint64_t native_legacy_surface_plane_size(OSObject *,uint32_t) {return 0;}'),
+        ('_native_legacy_surface_copy_value', 'extern "C" OSObject *native_legacy_surface_copy_value(OSObject *,const char *,uint32_t *) {return nullptr;}'),
+    ) if sym not in abi['bindings']
+) + '\n')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
+# On iPadOS 27 (not MACOS), also compile the clean-room software AppleCredentialManager
+# (NativeCredentialManager.cpp) with late OSMetaClass registration; macOS 27.3 keeps its stock kext.
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'
-compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
+keystore_extra = ('-I', str(ROOT / 'drivers/AppleKeyStoreState')) + (('-DSHENG_NATIVE_ACM=1',) if not MACOS else ())
+compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', keystore_extra)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
+acm_late_objects = []
+if not MACOS:
+    acm_src = ROOT / 'drivers/AppleKeyStoreState/NativeCredentialManager.cpp'
+    acm_obj = keyevents / 'NativeCredentialManager.o'
+    acm_late = keyevents / 'NativeCredentialManager.late.o'
+    compile_cpp(acm_src, acm_obj, ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
+    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeCredentialManager.cpp',
+         acm_obj, acm_late])
+    acm_late_objects = [acm_late]
+    print('ACM: compiled clean-room software AppleCredentialManager (iPadOS 27 only)')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
@@ -707,13 +734,13 @@ if USE_NATIVE_IOA2_AUDIO:
         patch_cmd += ['--kernelcache', Path(kc_env)]
     run(patch_cmd)
     run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2_OUT / 'NativeIOA2Audio.s', '-o', IOA2_OUT / 'NativeIOA2Audio.late.o'])
-    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
+    run(['xcrun', 'clang', '-target', TRIPLE, '-isysroot', sdk, '-c', IOA2 / f'abi/ios27-{BUILD}/IOAudio2Bindings.S', '-o', IOA2_OUT / 'IOAudio2Bindings.o'])
     board_objects += [IOA2_OUT / 'NativeIOA2Core.o', IOA2_OUT / 'NativeIOA2Audio.late.o', IOA2_OUT / 'IOAudio2Bindings.o']
-    print('Audio: pure-kernel NativeIOA2Audio bound for iPadOS 27 (24A446)')
-for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'ShengTftp', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
+    print(f'Audio: pure-kernel NativeIOA2Audio bound for iPadOS 27 ({BUILD})')
+for stem in ('QcomMdt', 'FatVolume', 'QcomQrtr', 'ShengQrtr', 'ShengAls', 'ShengImu', 'ShengTftp', 'QcomSmem', 'QcomSmp2p', 'QcomGlink', 'QcomQmp', 'QcomRpmh', 'ShengBattmgr', 'ShengChargeAuth',
              'ShengGpr', 'ShengAudioReach', 'ShengCs35l43', 'ShengCs35Halo', 'MhiBoot', 'GeniI2c', 'Wn8030', 'ShengScm') + (('QcomTeeMsg', 'ShengRpmb', 'ShengDevauth') if MACOS else ('LegacyDisplaySupport27',)):
     # Cold graph/DSP-init builders shrink dramatically under -Oz (~19.6 KiB saved in __PRELINK_TEXT).
-    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengTftp', 'ShengBattmgr') else ()
+    c_extra = ('-Oz',) if stem in ('ShengAudioReach', 'ShengCs35Halo', 'ShengAls', 'ShengImu', 'ShengTftp', 'ShengBattmgr') else ()
     compile_c(KITS / (stem + '.c'), board_dir / (stem + '.o'), extra=c_extra)
     board_objects.append(board_dir / (stem + '.o'))
 # Local stock tuning is consumed by this existing board builder, never by a
@@ -1139,6 +1166,10 @@ if MACOS:
          '--globalize-symbol=__GLOBAL__sub_I_ShengExternalDisplay.cpp', ext_obj, ext_late])
     input_objects.append(ext_late)
     print(f'ExternalDisplay: {len(ext_owned)} owned, {ext_vt} matches all {len(slots)} original diversities')
+else:
+    # iPadOS: publish deterministic root serial-number / mlb-serial-number and FairPlay fallback properties.
+    compile_cpp(KITS / 'FairPlayIdentity.cpp', OUT / 'FairPlayIdentity.o', ())
+    input_objects += [OUT / 'FairPlayIdentity.o']
 # Emit shared IOMobileFramebufferLegacy stubs after scanning all subclasses (NativeLegacyDisplay and ShengExternalDisplay)
 # so any non-pure base slot overridden by one subclass and inherited by another (e.g. setProperties) is bound.
 asm = OUT / 'original-bindings.S'
@@ -1164,7 +1195,7 @@ print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
+     OUT / 'KeyStoreProbe.o', keyevents_late, *acm_late_objects, *input_objects])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
@@ -1173,7 +1204,14 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/GopFramebuffer/NativeTimedPresent.h', source,
            ROOT / 'scripts' / ABI_PATH.name, keystore_source, KITS / 'AksDiagExport.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreEvents.cpp',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreCrypto.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreIdentityFile.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybag.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStorePasscodePolicy.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreRefKey.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeCredentialManager.h',
+           ROOT / 'drivers/AppleKeyStoreState/NativeCredentialManager.cpp',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
@@ -1182,7 +1220,7 @@ sources += [KITS / name for name in ('AudioProbe.cpp', 'ShengAudioReach.c', 'She
             'ShengCs35Halo.c', 'ShengCs35Halo.h', 'ShengStockAudio.h')]
 if USE_NATIVE_IOA2_AUDIO:
     sources += [IOA2 / 'include/NativeIOA2Audio.h', IOA2 / 'include/NativeIOA2Core.h', IOA2 / 'include/OriginalIOAudio2ABI.h',
-                IOA2 / 'src/NativeIOA2Core.c', IOA2 / 'src/NativeIOA2Audio.cpp', IOA2 / 'abi/ios27-24A446/IOAudio2Bindings.S',
+                IOA2 / 'src/NativeIOA2Core.c', IOA2 / 'src/NativeIOA2Audio.cpp', IOA2 / f'abi/ios27-{BUILD}/IOAudio2Bindings.S',
                 IOA2 / 'scripts/patch_ioa2_asm.py']
 sources += [ROOT / 'scripts/build-qca-bluetooth.py', BLUETOOTH / 'tools/source-lock.json']
 sources += [Path(name) for name in json.loads((board_dir / 'qca-bluetooth/report.json').read_text())['source']]
@@ -1208,6 +1246,7 @@ sources += [KITS / name for name in ('SmmuBypass.h', 'AppsSmmuLock.h', 'UsbProbe
             'ShengDscPps.h', 'ShengDpu9Backend.cpp', 'ShengDp.cpp', 'ShengDp.h', 'ShengDpCore.h', 'ShengQmpDpTables.h',
             'ShengBattery.cpp', 'ShengBattmgr.c', 'ShengBattmgr.h', 'ShengAdc5Gen3.h', 'ShengChargeThermal.h',
             'QcomQrtr.h', 'QcomQrtr.c', 'ShengQrtr.c', 'QcomQshPb.h', 'QcomQshAls.h', 'ShengAls.c',
+            'QcomQshImu.h', 'ShengImu.c',
             'QcomTftpQrtr.h', 'ShengTftp.c', 'QcomFastrpcProto.h', 'QcomFastrpcListener.h',
             'ShengSensorsVfs.h', 'ShengSensorsRegistryData.h', 'ShengFastRpc.cpp')]
 sources += [KITS / name for name in ('ShengAudioService.cpp', 'ShengAudioAbi.h', 'ShengAudioClient.h', 'ShengSpeakerEffects.h')]
@@ -1221,7 +1260,7 @@ if USE_UPSTREAM_QCOM_DEVAUTH:
     sources += [KITS / 'QcomDevAuth.cpp']
 sources += [KITS / name for name in ('WifiAwdl.cpp', 'WifiAwdl.h', 'WifiAwdlCore.h', 'WifiAwdlIoucRing.h', 'WifiLogExport.h')]
 if not MACOS:
-    sources += [KITS / 'LegacyDisplaySupport27.c']
+    sources += [KITS / 'LegacyDisplaySupport27.c', KITS / 'FairPlayIdentity.cpp', KITS / 'FairPlayIdentity.h']
 if MACOS:
     if not USE_UPSTREAM_QCOM_DEVAUTH:
         sources += [KITS / name for name in ('ShengDevauthProbe.cpp', 'QcomScm.h', 'QcomTeeMsg.c', 'QcomTeeMsg.h', 'ShengRpmb.c', 'ShengRpmb.h',

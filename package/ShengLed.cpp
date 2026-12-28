@@ -11,9 +11,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <stdint.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 #include "ShengLed.h"
 #include "ShengPowerPolicy.h"
 
@@ -76,7 +74,6 @@ void wakeWorker()
     thread_wakeup(&gWakeEvent);
 }
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IOReturn ledSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t)
 {
     switch (message) {
@@ -102,7 +99,6 @@ IOReturn ledSleepWake(void *, void *, natural_t message, IOService *, void *, vm
     }
     return kIOReturnSuccess;
 }
-#endif
 
 void ledThread(void *, wait_result_t)
 {
@@ -170,21 +166,17 @@ void ledThread(void *, wait_result_t)
           hw.lpg_apid, hw.lpg_type, hw.lpg_subtype, hw.triled_apid, hw.triled_type, hw.triled_subtype,
           currentOn ? 1 : 0);
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *sleepNotifier = nullptr;
     unsigned notifierTries = 0;
-#endif
 
     uint32_t seenSeq = 0;
     for (;;) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!sleepNotifier && notifierTries < 240u) {
             if (IOService::getPMRootDomain()) {
                 sleepNotifier = registerSleepWakeInterest(ledSleepWake, nullptr, nullptr);
             }
             ++notifierTries;
         }
-#endif
         const uint32_t seq = __atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE);
         const uint32_t mode = sheng_power_read_led_mode();
         const uint32_t mic = readMicActive();
@@ -212,11 +204,7 @@ void ledThread(void *, wait_result_t)
         if (__atomic_load_n(&gWakeSeq, __ATOMIC_ACQUIRE) != seenSeq) continue;
 
         // Poll only while waiting for PMRootDomain sleep notifier; afterward sleep until explicitly woken.
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool waitForever = sleepNotifier || notifierTries >= 240u;
-#else
-        const bool waitForever = true;
-#endif
         if (waitForever) {
             assert_wait(&gWakeEvent, THREAD_UNINT);
         } else {

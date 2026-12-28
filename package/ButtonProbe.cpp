@@ -13,10 +13,8 @@
 #include <IOKit/IODeviceMemory.h>
 #include <kern/thread.h>
 #include <pexpert/pexpert.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOService.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 extern "C" {
 #include "BootResetCore.h"
 #include "ShengSleep.h"
@@ -197,10 +195,10 @@ void buttonsThread(void *, wait_result_t) {
         uint32_t mask = pressed();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         const bool physicalPower = (mask & kReportPower) != 0;
+#endif
         if (__atomic_exchange_n(&gWakeUserActive, 0, __ATOMIC_ACQ_REL)) {
             if (IOPMrootDomain *root = IOService::getPMRootDomain()) root->requestUserActive(root, "sheng power key");
         }
-#endif
         int swallow = __atomic_load_n(&gSwallowPower, __ATOMIC_ACQUIRE);
         if (swallow) {
             if (!sheng_sleep_swallow(&swallow, (mask & kReportPower) != 0)) mask &= ~kReportPower;

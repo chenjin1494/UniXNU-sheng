@@ -32,8 +32,11 @@ static int emit(QcomQrtr *q, uint32_t type, uint32_t from_port, uint32_t node, u
     put32(packet + 24, node);
     put32(packet + 28, port);
     for (uint32_t i = 0; i < padded; ++i) packet[QCOM_QRTR_HEADER + i] = i < length ? data[i] : 0;
-    if (q->send(q->send_context, packet, QCOM_QRTR_HEADER + padded)) {q->tx_refused++; return -1;}
-    q->tx_packets++;
+    if (q->send(q->send_context, packet, QCOM_QRTR_HEADER + padded)) {
+        __atomic_fetch_add(&q->tx_refused, 1u, __ATOMIC_RELAXED);
+        return -1;
+    }
+    __atomic_fetch_add(&q->tx_packets, 1u, __ATOMIC_RELAXED);
     return 0;
 }
 

@@ -13,6 +13,7 @@
 #include <sys/fcntl.h>
 #include <sys/kauth.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include "FatVolume.h"
 #include "QcomMdt.h"
 
@@ -22,6 +23,23 @@ void sheng_fw_close(void *handle);
 
 extern int native_ufs_part_find(const char *name, uint32_t *lun, uint64_t *first, uint64_t *blocks) __attribute__((weak_import));
 extern int native_ufs_part_read(uint32_t lun, uint64_t lba, uint32_t blocks, void *dst) __attribute__((weak_import));
+
+// Serializes all access to the shared modem_a/modem_b FAT volume and block cache across
+// concurrent kernel callers (ADSP, fingerprint, video, devauth).
+static IOLock *gFwLock;
+static IOLock *fw_lock_get(void)
+{
+    IOLock *lock = __atomic_load_n(&gFwLock, __ATOMIC_ACQUIRE);
+    while (!lock) {
+        IOLock *candidate = IOLockAlloc();
+        if (!candidate) { IOSleep(1); continue; }
+        if (__atomic_compare_exchange_n(&gFwLock, &lock, candidate, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            lock = candidate;
+        else
+            IOLockFree(candidate);
+    }
+    return lock;
+}
 
 // ---- the firmware partition ----
 struct partition {
@@ -130,7 +148,10 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
     struct sheng_fw *fw = IOMallocType(struct sheng_fw);
     int error;
     if (!strncmp(path, "modem:", 6)) {
+        IOLock *lock = fw_lock_get();
+        IOLockLock(lock);
         error = openModem(path + 6, &fw->modem, size);
+        IOLockUnlock(lock);
     } else {
         vfs_context_t ctx = vfs_context_kernel();
         struct vnode_attr va;
@@ -155,7 +176,13 @@ int sheng_fw_open(const char *path, void **handle, uint64_t *size)
 int sheng_fw_read(void *handle, uint64_t offset, void *to, size_t length)
 {
     struct sheng_fw *fw = handle;
-    if (fw->modem) return qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+    if (fw->modem) {
+        IOLock *lock = fw_lock_get();
+        IOLockLock(lock);
+        const int error = qcom_mdt_split_read(&fw->modem->split, pieceRead, fw->modem, offset, to, length) ? EIO : 0;
+        IOLockUnlock(lock);
+        return error;
+    }
     vfs_context_t ctx = vfs_context_kernel();
     uint8_t *out = (uint8_t *)to;
     while (length) {

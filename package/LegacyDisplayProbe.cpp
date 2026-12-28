@@ -479,8 +479,24 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     // point in each direction (1 = native pixels). This is not physical pixel density,
     // panel timing, an Apple device identity or a synthesized mode list.
     unitScaleChosen=IORegistryEntry::fromPath("/chosen",gIODTPlane);
-    if(!unitScaleChosen || !publishOrMatchWord(unitScaleChosen,"display-scale",enabled,unitScaleAdded) ||
-       !publishOrMatchWord(unitScaleChosen,"display-rotation",video.v_rotate,unitRotationAdded)) {
+    if(!unitScaleChosen || !publishOrMatchWord(unitScaleChosen,"display-scale",enabled,unitScaleAdded)) {
+        finishUnitScalePolicy(false);return false;
+    }
+    // Preserve an existing board ADT panel mounting angle (0/90/180/270 deg) so
+    // MobileGestalt, QuartzCore and BackBoard rotate in scene transforms while GOP/DPU
+    // continue scanning the physical panel dimensions unchanged. Default to 0 when absent.
+    OSObject *rotProperty=unitScaleChosen->getProperty("display-rotation");
+    uint32_t expectedRotation=video.v_rotate;
+    if(rotProperty) {
+        OSData *rotData=OSDynamicCast(OSData,rotProperty);
+        if(!rotData || rotData->getLength()!=sizeof(expectedRotation)) {
+            finishUnitScalePolicy(false);return false;
+        }
+        memcpy(&expectedRotation,rotData->getBytesNoCopy(),sizeof(expectedRotation));
+        if(expectedRotation>=360u || (expectedRotation%90u)!=0u) {
+            finishUnitScalePolicy(false);return false;
+        }
+    } else if(!publishOrMatchWord(unitScaleChosen,"display-rotation",expectedRotation,unitRotationAdded)) {
         finishUnitScalePolicy(false);return false;
     }
     OSData *scale=OSDynamicCast(OSData,unitScaleChosen->getProperty("display-scale"));
@@ -491,8 +507,9 @@ __attribute__((noinline)) bool native_legacy_gop_mapping_observed(IOService *obj
     }
     memcpy(&actualScale,scale->getBytesNoCopy(),4);memcpy(&actualRotation,rotation->getBytesNoCopy(),4);
     native_legacy_chosen_scale=actualScale;native_legacy_chosen_rotation=actualRotation;
-    native_legacy_unit_scale_status=actualScale==enabled && actualRotation==video.v_rotate?0:2;
+    native_legacy_unit_scale_status=actualScale==enabled && actualRotation==expectedRotation?0:2;
     if(native_legacy_unit_scale_status){finishUnitScalePolicy(false);return false;}
+    IOLog("SHENG: display mounting=%u deg scanout=%ux%u scale=%u\n",actualRotation,width,height,actualScale);
     return true;
 }
 __attribute__((noreturn,noinline)) void native_legacy_backend_guard(unsigned slot,void *object,void *caller) {
@@ -551,6 +568,8 @@ extern void sheng_usb_probe(void) __attribute__((weak_import));
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern "C" void sheng_ethernet_probe(void) __attribute__((weak_import));   // macOS builds only (ShengEthernet.cpp)
 extern "C" void sheng_software_aes_probe(void) __attribute__((weak_import));   // macOS builds only (SoftwareAesProbe.cpp)
+#else
+extern "C" void sheng_fp_publish_platform_properties(void) __attribute__((weak_import));   // FairPlayIdentity.cpp
 #endif
 extern void sheng_adsp_probe(void);
 extern void sheng_battery_probe(void);
@@ -693,6 +712,8 @@ void native_legacy_display_late_probe(void) {
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // First: AppleImage4's start already waits for an IOAESAccelerator, holding its expert lock (SoftwareAesProbe.cpp).
     if (sheng_software_aes_probe) sheng_software_aes_probe();
+#else
+    if (sheng_fp_publish_platform_properties) sheng_fp_publish_platform_properties();
 #endif
     native_keystore_probe();
     sheng_cpufreq_probe();

@@ -310,7 +310,7 @@ for needle in ('extern volatile uint32_t native_gpu_llcc[16] __attribute__((weak
 
 watchdog = (PACKAGE / 'BootWatchdogPolicy.c').read_text()
 if 'gop-timed-present=1' not in watchdog:
-    raise SystemExit('FAIL: BootWatchdogPolicy.c missing gop-timed-present=1 in macOS PE_builtin_boot_args')
+    raise SystemExit('FAIL: BootWatchdogPolicy.c missing gop-timed-present=1 in PE_builtin_boot_args')
 
 # Compile and execute PE_builtin_boot_args (macOS vs iPadOS) and the production gpu-preempt parse line.
 builtin_decl = watchdog[watchdog.index('char PE_builtin_boot_args[]'):watchdog.index(';\n', watchdog.index('char PE_builtin_boot_args[]')) + 2]
@@ -333,10 +333,11 @@ static int PE_parse_boot_argn(const char *k, void *out, int sz) {{
 }}
 int main(void) {{
     assert(sizeof(PE_builtin_boot_args) < 1024);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     assert(strstr(PE_builtin_boot_args, " gop-timed-present=1") != NULL);
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    assert(strstr(PE_builtin_boot_args, " gpu-bundle-system=1") != NULL);
 #else
-    assert(strstr(PE_builtin_boot_args, "gop-timed-present") == NULL);
+    assert(strstr(PE_builtin_boot_args, " gpu-bundle-system=1") == NULL);
 #endif
     bool gPreemptWanted = false;
     unsigned gPreemptMode = 0;
@@ -359,6 +360,77 @@ int main(void) {{
         bin_path = t / ('boot_args_' + os_flag[-1])
         subprocess.run(['clang', '-std=c11', os_flag, '-Wall', '-Wextra', '-Werror', '-O1',
                         '-fsanitize=address,undefined', str(c_src), '-o', str(bin_path)], check=True)
+        subprocess.run([str(bin_path)], check=True)
+
+# Verify publishMetal() publishes macOS IOGLBundleName only under XNU_TARGET_OS_OSX and iPadOS IOGLES* keys otherwise.
+pm_start = probe.index('void publishMetal() {')
+pm_anchor = probe.index('accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");', pm_start)
+pm_stage4 = probe.index('gMetalStage = 4;', pm_anchor)
+pm_gl_block = probe[pm_anchor:pm_stage4]
+gl_if = pm_gl_block.index('#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX')
+gl_else = pm_gl_block.index('#else', gl_if)
+gl_endif = pm_gl_block.index('#endif', gl_else)
+gl_osx_branch = pm_gl_block[gl_if:gl_else]
+gl_ios_branch = pm_gl_block[gl_else:gl_endif]
+if 'accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");' not in gl_osx_branch:
+    raise SystemExit('FAIL: publishMetal() macOS branch missing IOGLBundleName=AppleMetalOpenGLRenderer')
+for forbidden in ('IOGLESBundleName', 'IOGLESMetalBundleName', 'IOGLESDefaultUseMetal'):
+    if forbidden in gl_osx_branch:
+        raise SystemExit(f'FAIL: publishMetal() macOS branch must not set {forbidden!r}')
+for needle in ('accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");',
+               'accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");',
+               'accelerator->setProperty("IOGLESDefaultUseMetal", true);'):
+    if needle not in gl_ios_branch:
+        raise SystemExit(f'FAIL: publishMetal() iPadOS branch missing {needle!r}')
+if 'IOGLBundleName' in gl_ios_branch:
+    raise SystemExit('FAIL: publishMetal() iPadOS branch must not set IOGLBundleName')
+
+gl_prod_snippet = pm_gl_block[gl_if:gl_endif + len('#endif')]
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    gl_src = t / 'publish_metal_gl_check.cpp'
+    gl_src.write_text(f'''#include <cassert>
+#include <cstring>
+
+struct MockAccelerator {{
+    const char *iogl = nullptr;
+    const char *iogles = nullptr;
+    const char *iogles_metal = nullptr;
+    int iogles_default_metal = -1;
+    void setProperty(const char *key, const char *val) {{
+        if (std::strcmp(key, "IOGLBundleName") == 0) iogl = val;
+        else if (std::strcmp(key, "IOGLESBundleName") == 0) iogles = val;
+        else if (std::strcmp(key, "IOGLESMetalBundleName") == 0) iogles_metal = val;
+        else assert(false && "unexpected string property");
+    }}
+    void setProperty(const char *key, bool val) {{
+        if (std::strcmp(key, "IOGLESDefaultUseMetal") == 0) iogles_default_metal = val ? 1 : 0;
+        else assert(false && "unexpected bool property");
+    }}
+}};
+
+int main() {{
+    MockAccelerator mock;
+    MockAccelerator *accelerator = &mock;
+{gl_prod_snippet}
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+    assert(mock.iogl && std::strcmp(mock.iogl, "AppleMetalOpenGLRenderer") == 0);
+    assert(mock.iogles == nullptr);
+    assert(mock.iogles_metal == nullptr);
+    assert(mock.iogles_default_metal == -1);
+#else
+    assert(mock.iogl == nullptr);
+    assert(mock.iogles && std::strcmp(mock.iogles, "AppleMetalGLRenderer") == 0);
+    assert(mock.iogles_metal && std::strcmp(mock.iogles_metal, "AppleMetalGLRenderer") == 0);
+    assert(mock.iogles_default_metal == 1);
+#endif
+    return 0;
+}}
+''')
+    for idx, os_flag in enumerate(('-DXNU_TARGET_OS_OSX=1', '-DXNU_TARGET_OS_OSX=0', '-DXNU_TARGET_OS_IOS')):
+        bin_path = t / f'publish_metal_gl_{idx}'
+        subprocess.run(['clang++', '-std=gnu++2b', os_flag, '-Wall', '-Wextra', '-Werror', '-O1',
+                        '-fsanitize=address,undefined', str(gl_src), '-o', str(bin_path)], check=True)
         subprocess.run([str(bin_path)], check=True)
 
 hb_start = probe.index('void heartbeat() {')

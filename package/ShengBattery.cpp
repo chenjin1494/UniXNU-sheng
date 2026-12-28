@@ -19,9 +19,7 @@
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/IOPMPowerSource.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 #include <libkern/c++/OSBoolean.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
@@ -170,7 +168,6 @@ class ShengBattery : public IOPMPowerSource {
     // Alt Mode. Enabled by default when DP PAN is active; override with dp-uor=0.
     bool dpSwapEnabled = true, dpSwapArmed = false;
     uint32_t dpSwapSentGen = 0, dpSwapRetries = 0;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     int rootAcSent = -1;    // the AC state last sent to IOPMrootDomain, -1 until first known reading
     IONotifier *sleepNotifier = nullptr;
     volatile uint32_t wakePending = 0, sleepPending = 0;
@@ -191,7 +188,6 @@ class ShengBattery : public IOPMPowerSource {
         if (!sleepNotifier && IOService::getPMRootDomain())
             sleepNotifier = registerSleepWakeInterest(&ShengBattery::sleepWake, this, nullptr);
     }
-#endif
 
     bool observeCable() {
         uint32_t generation = 0, status = 0;
@@ -827,7 +823,6 @@ class ShengBattery : public IOPMPowerSource {
         native_battery_stats[10] = (bm.valid >> BmUsbType) & 1u ? bm.value[BmUsbType] : -1;
         native_battery_stats[11] = s.full_mah; native_battery_stats[12] = s.design_mah; native_battery_stats[13] = s.cycles;
         recordRaw();
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Synchronize IOPMrootDomain::acAdaptorConnected on the very first known reading (even when booting on battery!)
         // and on every confirmed AC edge; otherwise XNU leaves acAdaptorConnected stuck true from boot.
         if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
@@ -838,7 +833,6 @@ class ShengBattery : public IOPMPowerSource {
                 IOLog("sheng battery: root domain AC state synced to %d\n", rootAcSent);
             }
         }
-#endif
         const int change = sheng_battmgr_power_change(&lastExternal, s.external_known, s.external);
         if (chargeThermalEnabled && s.external_known) {
             const bool ext = s.external != 0;
@@ -857,7 +851,6 @@ class ShengBattery : public IOPMPowerSource {
             registerService();
             native_battery_stats[0] = 4;
         }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Plugging or unplugging power counts as a user action (ShengBattmgr.h). powerd gets the request before the source change,
         // so the battery's shorter display sleep does not dim a display whose cable the user just moved.
         if (change != BmPowerSame) {
@@ -872,7 +865,6 @@ class ShengBattery : public IOPMPowerSource {
                 IOLog("sheng battery: power %s, wake-on-ac disabled while panel off\n", change == BmPowerConnected ? "connected" : "disconnected");
             }
         }
-#endif
         updateStatus();
     }
     void counters() {
@@ -946,9 +938,7 @@ class ShengBattery : public IOPMPowerSource {
             const bool before = self->wasUp;
             self->wasUp = up;
             if (up && !before) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                 self->ensureSleepInterest();
-#endif
                 const int attached = __atomic_load_n(&gKeyboardAttached, __ATOMIC_ACQUIRE);
                 if (attached >= 0) sheng_battmgr_keyboard(&self->bm, attached);
                 self->syncChargeLimit();
@@ -992,7 +982,6 @@ class ShengBattery : public IOPMPowerSource {
                 self->cableKnown = self->usbDisconnected = false;
             }
         }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (__atomic_exchange_n(&self->sleepPending, 0u, __ATOMIC_ACQ_REL)) {
             self->systemSleeping = true;
             self->updateChargeThermalTimer(false);
@@ -1015,7 +1004,6 @@ class ShengBattery : public IOPMPowerSource {
                 self->refresh->setTimeoutMS(self->refreshIntervalMs());
             }
         }
-#endif
         if (__atomic_exchange_n(&gPanReenablePending, 0u, __ATOMIC_ACQ_REL)) {
             if (self->wasUp && sheng_dp_altmode_start && self->panTimer) {
                 self->panAcked = false;
@@ -1158,9 +1146,7 @@ public:
         channel = sheng_adsp_channel ? sheng_adsp_channel("PMIC_RTR_ADSP_APPS", 1024, 4, 0, &client, this) : nullptr;
         if (!channel) return false;
         native_battery_stats[0] = 2;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         ensureSleepInterest();
-#endif
         __atomic_store_n(&gKeyboardInbox, inbox, __ATOMIC_RELEASE);
         inbox->interruptOccurred(nullptr, nullptr, 0);  // replay a cover state received before this service started
         return true;

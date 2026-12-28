@@ -2060,15 +2060,21 @@ void publishMetal() {
     // the original profiles name no class of this driver, and any Metal client (the wallpaper's poster extensions, widgets, icons) runs the plugin.
     accelerator->setProperty("NativeSandboxGrantProcess", "*");
     accelerator->setProperty("MetalPluginClassName", "NativeAdrenoMetalDevice");
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     accelerator->setProperty("IOGLBundleName", "AppleMetalOpenGLRenderer");
+#else
+    accelerator->setProperty("IOGLESBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESMetalBundleName", "AppleMetalGLRenderer");
+    accelerator->setProperty("IOGLESDefaultUseMetal", true);
+#endif
+    accelerator->setProperty("model", "Adreno 740");
+    accelerator->setProperty("gpu-core-count", 6, 32);   // shader processors
     gMetalStage = 4;
     IOService *attachParent = native_adreno_published_service ? native_adreno_published_service() : nullptr;
     if (!attachParent) attachParent = IOService::getPlatform();
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // System Information lists the GPU that is the first child of a service named "sgx", by these two properties. The node carries no
     // device_type "sgx": with it the report names Apple as the vendor and the chip as the GPU.
-    accelerator->setProperty("model", "Adreno 740");
-    accelerator->setProperty("gpu-core-count", 6, 32);   // shader processors
     IOService *gpuNode = new IOService;
     if (gpuNode && gpuNode->init()) {
         gpuNode->setName("sgx");
@@ -2923,6 +2929,8 @@ void gpuDcvsThread(void *, wait_result_t) {
     uint64_t lastBusy = gpuBusyTicks(), lastT = mach_absolute_time(), idleSince = lastT;
     uint64_t runNs = 0, winBusy = 0, winNs = 0, atLevel[kGpuTop + 1] = {};
     ShengGpuDcvsState dcvsState = {};
+    ShengGpuDcvsRenderState renderState = {};
+    uint32_t lastDispHints = __atomic_load_n(&native_gpu_dcvs_extra[0], __ATOMIC_RELAXED);
     unsigned hold = 0;
     unsigned span = bootArg("gpu-dcvs-span", 3);
     if (span < 1) span = 1;
@@ -3026,7 +3034,8 @@ void gpuDcvsThread(void *, wait_result_t) {
         spanActive = (spanActive << 1 | (active ? 1u : 0u)) & ((1u << span) - 1);
         uint64_t sumBusy = 0, sumNs = 0, sumWork = 0;
         for (unsigned i = 0; i < span; ++i) {sumBusy += spanBusy[i]; sumNs += spanNs[i]; sumWork += spanWork[i];}
-        __atomic_store_n(&sheng_gpu_busy_pm, sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u, __ATOMIC_RELAXED);
+        const uint32_t gpuBusyNowPm = sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u;
+        __atomic_store_n(&sheng_gpu_busy_pm, gpuBusyNowPm, __ATOMIC_RELAXED);
         // The MHz that would have kept the span 50 % busy, and the highest such value of the last `keep` windows.
         const uint64_t need = sumWork * 2 / sumNs;
         kept[keptAt] = need;
@@ -3041,12 +3050,20 @@ void gpuDcvsThread(void *, wait_result_t) {
             __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) != 0) && !extActive;
         const uint32_t thermLevel = &sheng_thermal_pressure_level
             ? __atomic_load_n(&sheng_thermal_pressure_level, __ATOMIC_ACQUIRE) : 0u;
-        const bool activeGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
+        const uint64_t dispWait = __atomic_load_n(&gDcvsLastDisplayWait, __ATOMIC_RELAXED);
+        uint64_t dispAgeNs = UINT64_MAX;
+        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
+        const uint32_t nowDispHints = __atomic_load_n(&native_gpu_dcvs_extra[0], __ATOMIC_RELAXED);
+        const bool dispBurst = (nowDispHints != lastDispHints) || (dispAgeNs <= baseCfg.display_bound_ns);
+        lastDispHints = nowDispHints;
+        const bool rawActiveGpuRender = (&sheng_sched_has_active_gpu_render != nullptr) &&
             sheng_sched_has_active_gpu_render();
+        const bool activeGpuRender = sheng_gpu_dcvs_sustained_render_update(
+            &renderState, rawActiveGpuRender, gpuBusyNowPm, dispBurst);
         cfg = sheng_gpu_dcvs_effective_config_ex(&baseCfg, powerMode, panelOff, thermLevel, activeGpuRender);
         const bool brightSaveOn = (&sheng_bright_save != nullptr &&
             __atomic_load_n(&sheng_bright_save, __ATOMIC_ACQUIRE) != 0u);
-        sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, activeGpuRender, brightSaveOn);
+        sheng_gpu_dcvs_apply_bright_save(&cfg, powerMode, panelOff, rawActiveGpuRender, brightSaveOn);
         gDcvsDisplayWake = cfg.display_wake;
         if (active) {
             idleSince = t;
@@ -3068,9 +3085,6 @@ void gpuDcvsThread(void *, wait_result_t) {
         }
         uint64_t quietNs = 0;
         if (!spanActive && t >= idleSince) absolutetime_to_nanoseconds(t - idleSince, &quietNs);
-        const uint64_t dispWait = __atomic_load_n(&gDcvsLastDisplayWait, __ATOMIC_RELAXED);
-        uint64_t dispAgeNs = UINT64_MAX;
-        if (dispWait && t >= dispWait) absolutetime_to_nanoseconds(t - dispWait, &dispAgeNs);
         int32_t gpuMc = SHENG_GPU_THERMAL_NONE;
         if (&sheng_thermal_boost_snapshot) {
             ShengThermalBoostSnapshot tsnap = {};
@@ -3115,10 +3129,9 @@ void gpuDcvsThread(void *, wait_result_t) {
             dcvsState.down = 0;
         }
         if (ifpcFlag(kIfpcFlagEnabled) && ifpcFlag(kIfpcFlagLoadKeepalive)) {
-            const uint32_t gpuBusyNowPm = sumNs ? (uint32_t)(sumBusy * 1000ull / sumNs) : 0u;
             const bool pausedNow = ifpcFlag(kIfpcFlagPaused);
             const bool wantPause = sheng_gpu_ifpc_should_pause(
-                cur, cfg.floor, gpuBusyNowPm, activeGpuRender ? 1 : 0,
+                cur, cfg.floor, gpuBusyNowPm, rawActiveGpuRender ? 1 : 0,
                 panelOff ? 1 : 0, quietNs, pausedNow ? 1 : 0) != 0;
             if (wantPause && !pausedNow) ifpcPauseForLoad();
             else if (!wantPause && pausedNow) ifpcResumeFromLoad();

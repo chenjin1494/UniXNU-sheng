@@ -4,20 +4,27 @@
 # via UniXNU's "unixnu release" pipeline.
 set -euo pipefail
 
+# Avoid inheriting a host MacOSX SDKROOT into iPhoneOS kernel driver builds,
+# and provide llvm-objcopy for NativeMetal without shadowing Apple Xcode clang.
+unset SDKROOT
+if ! command -v llvm-objcopy >/dev/null 2>&1 && [ -d /opt/local/libexec/llvm-23/bin ]; then
+  export PATH="${PATH}:/opt/local/libexec/llvm-23/bin"
+fi
+
 usage() {
   cat <<'EOF'
 Usage: scripts/package.sh [OPTIONS] [-- EXTRA_UNIXNU_ARGS...]
 
 Options:
   --os <macos|macos-27|27|26|17|PROFILE>
-                          Target OS profile (default: macos-27). "macos" aliases "macos-27".
+                          Target OS profile (default: 27 -> ipados-27.3.1-24C101). "macos" aliases "macos-27".
   --unixnu <path>         Path to UniXNU checkout (overrides UNIXNU_ROOT and board.toml).
   --page-size <16k|4k>    CPU page size (default: 16k for macos/27, 4k for 26/17).
                           GPU SMMU always uses 4 KiB pages (16K/4K hybrid on 16k).
   --gpu-backend <native|m2v>
                           Metal GPU backend (default: native [NativeMetal]).
   --ram <8gb|12gb|16gb|all>
-                          UEFI RAM memory-map target (default: 8gb; "all" builds
+                          UEFI RAM memory-map target (default: 12gb; "all" builds
                           boot-8gb.img, boot-12gb.img and boot-16gb.img).
   --uefi <path>           Path to uefi-sheng checkout (forwarded to unixnu).
   --init-data             Create a new installation Data seed if none exists (forwarded).
@@ -37,7 +44,7 @@ OS_RAW=""
 UNIXNU_ARG="${UNIXNU_ROOT:-}"
 PAGE_SIZE_RAW=""
 GPU_BACKEND="${UNIXNU_GPU_BACKEND:-native}"
-RAM_RAW="${SHENG_RAM_GB:-8gb}"
+RAM_RAW="${SHENG_RAM_GB:-12gb}"
 UEFI_ARG="${UNIXNU_UEFI:-}"
 INIT_DATA=0
 SKIP_EXTRACT=0
@@ -125,14 +132,19 @@ while [ $# -gt 0 ]; do
   esac
 done
 
-case "${OS_RAW:-macos}" in
+case "${OS_RAW:-27}" in
   macos|macos-27|macos-27.3-26C5035r)
     OS_ARG="macos-27"
     OS_PROFILE="macos-27.3-26C5035r"
     DEFAULT_PAGE_SIZE="16k"
     ;;
-  27|ipados-27|ipados-27.0.1-24A446)
-    OS_ARG="27"
+  27|ipados-27|ipados-27.3.1-24C101)
+    OS_ARG="ipados-27.3.1-24C101"
+    OS_PROFILE="ipados-27.3.1-24C101"
+    DEFAULT_PAGE_SIZE="16k"
+    ;;
+  27.0.1|ipados-27.0.1-24A446)
+    OS_ARG="ipados-27.0.1-24A446"
     OS_PROFILE="ipados-27.0.1-24A446"
     DEFAULT_PAGE_SIZE="16k"
     ;;
@@ -212,7 +224,7 @@ DEFCONFIG_OVERRIDE=""
 if [ "$PAGE_SIZE_LABEL" = "4k" ]; then
   case "$OS_ARG" in
     macos-27) DEFCONFIG_OVERRIDE="sheng_macos_4k_defconfig" ;;
-    27) DEFCONFIG_OVERRIDE="sheng_ipados27_4k_defconfig" ;;
+    27|ipados-27*) DEFCONFIG_OVERRIDE="sheng_ipados27_4k_defconfig" ;;
   esac
 fi
 
@@ -324,7 +336,7 @@ CONFIG_DIR_NAME="${DEFCONFIG_OVERRIDE%_defconfig}"
 if [ -z "$CONFIG_DIR_NAME" ]; then
   case "$OS_ARG" in
     macos-27) CONFIG_DIR_NAME="sheng_macos" ;;
-    27) CONFIG_DIR_NAME="sheng_ipados27" ;;
+    27|ipados-27*) CONFIG_DIR_NAME="sheng_ipados27" ;;
     26) CONFIG_DIR_NAME="sheng_ipados26" ;;
     17) CONFIG_DIR_NAME="sheng" ;;
   esac

@@ -227,13 +227,43 @@ void testDesktopAwareTriStateDisplayWake() {
     d = sheng_gpu_dcvs_decide(&game, &in, &st);
     CHECK(d.want == 3 && !d.display_boosted);
 
-    // Mode 1 also suppressed under LPM, HIGH_POWER, panel_off, and thermal_level >= 1.
+    // Mode 1 suppressed under LPM, HIGH_POWER, panel_off, and thermal_level >= 3 (or >= 1 with legacy cpuss_thermal_cap).
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false).display_wake);
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, false).display_wake);
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, true, 0, false).display_wake);
+    // Decoupled default (cpuss_thermal_cap=false): CPUSS Moderate/Heavy (1..2) keeps display_wake active
+    // while GPU-die thermal curve (gpu_mc < resume_mc) and Trapping/Sleeping (3..4) remain enforced.
+    CHECK(sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1, false).display_wake);
+    CHECK(sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 2, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 3, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 4, false).display_wake);
+    auto legacyBase = base;
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&legacyBase, true);
     for (uint32_t lvl = 1; lvl <= 4; ++lvl) {
-        CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, lvl, false).display_wake);
+        CHECK(!sheng_gpu_dcvs_effective_config_ex(&legacyBase, SHENG_GPU_PM_AUTO, false, lvl, false).display_wake);
     }
+
+    // Background/compositor-side Metal clients (< 250 pm busy) and active 120 Hz display flip bursts
+    // must NOT starve display_wake; sustained 3D gaming (>= 250 pm x 3 ticks without flip burst) still suppresses it.
+    ShengGpuDcvsRenderState rst = {};
+    for (int i = 0; i < 10; ++i) {
+        CHECK(!sheng_gpu_dcvs_sustained_render_update(&rst, true, 120u, false));
+    }
+    CHECK(!rst.sustained);
+    // Two ticks >= 250 pm not yet sustained; 3rd tick enters sustained suppression when no flip burst.
+    CHECK(!sheng_gpu_dcvs_sustained_render_update(&rst, true, 300u, false));
+    CHECK(!sheng_gpu_dcvs_sustained_render_update(&rst, true, 300u, false));
+    CHECK(sheng_gpu_dcvs_sustained_render_update(&rst, true, 300u, false));
+    CHECK(rst.sustained);
+    // Holds down to 200 pm without flip burst.
+    CHECK(sheng_gpu_dcvs_sustained_render_update(&rst, true, 200u, false));
+    // Active display flip burst (< 500 pm) overrides suppression so 120 Hz flips wake promptly.
+    CHECK(!sheng_gpu_dcvs_sustained_render_update(&rst, true, 350u, true));
+    // Heavy GPU-bound gaming (>= 500 pm) stays suppressed even with display wait.
+    CHECK(sheng_gpu_dcvs_sustained_render_update(&rst, true, 650u, true));
+    // Drops cleanly once raw_active_gpu_render clears or busy < 200 pm.
+    CHECK(!sheng_gpu_dcvs_sustained_render_update(&rst, true, 199u, false));
+    CHECK(!rst.sustained);
 
     // Rollback mode 0 (OFF): always disabled even on nominal AUTO desktop.
     sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_OFF);
@@ -241,7 +271,7 @@ void testDesktopAwareTriStateDisplayWake() {
     const auto off = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
     CHECK(!off.display_wake && !sheng_gpu_dcvs_eligible(&off, false, 60000, 3));
 
-    // Mode 2 (ALWAYS): active on desktop AND gaming (AUTO/HIGH_POWER, nominal), still suppressed by LPM/panel_off/thermal.
+    // Mode 2 (ALWAYS): active on desktop AND gaming (AUTO/HIGH_POWER), suppressed by LPM/panel_off/thermal >= 3 (or >= 1 with legacy cap).
     sheng_gpu_dcvs_set_display_wake_mode(&base, SHENG_GPU_DISPLAY_WAKE_ALWAYS);
     CHECK(base.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_ALWAYS && base.display_wake);
     const auto alwaysGame = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, true);
@@ -254,7 +284,11 @@ void testDesktopAwareTriStateDisplayWake() {
     CHECK(sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_HIGH_POWER, false, 0, true).display_wake);
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false).display_wake);
     CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, true, 0, false).display_wake);
-    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1, false).display_wake);
+    CHECK(sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 1, false).display_wake);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 3, false).display_wake);
+    auto legacyAlways = base;
+    sheng_gpu_dcvs_set_cpuss_thermal_cap(&legacyAlways, true);
+    CHECK(!sheng_gpu_dcvs_effective_config_ex(&legacyAlways, SHENG_GPU_PM_AUTO, false, 1, false).display_wake);
 
     // Out-of-range mode clamps safely to ALWAYS.
     sheng_gpu_dcvs_set_display_wake_mode(&base, 99u);

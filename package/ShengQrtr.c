@@ -34,12 +34,24 @@ static const QcomPdDomain kDomainsAls[] = {
 
 extern void sheng_als_attach(void) __attribute__((weak_import));
 extern int sheng_als_enabled(void) __attribute__((weak_import));
+extern void sheng_imu_init(void) __attribute__((weak_import));
+extern void sheng_imu_qrtr_service_event(uint32_t service, uint32_t instance, uint32_t node, uint32_t port, int up)
+    __attribute__((weak_import));
 extern void sheng_tftp_attach(void) __attribute__((weak_import));
 extern void sheng_fastrpc_start(void) __attribute__((weak_import));
 
 static QcomQrtr gQrtr;
 static ShengAdspChannel *gChannel;
 static volatile uint32_t gServlocAns;
+static QcomQrtrServiceEvent gServiceHook;
+static void *gServiceHookCtx;
+
+static void serviceDispatch(void *context, QcomQrtr *q, uint32_t service, uint32_t instance, uint32_t node, uint32_t port, int added)
+{
+    (void)context;
+    if (gServiceHook) gServiceHook(gServiceHookCtx, q, service, instance, node, port, added);
+    if (&sheng_imu_qrtr_service_event) sheng_imu_qrtr_service_event(service, instance, node, port, added);
+}
 
 static int send(void *context, const uint8_t *packet, uint32_t length)
 {
@@ -146,7 +158,9 @@ int sheng_qrtr_find_remote(uint32_t service, uint32_t *node_out, uint32_t *port_
 
 void sheng_qrtr_set_service_hook(QcomQrtrServiceEvent hook, void *context)
 {
-    qcom_qrtr_set_service_hook(&gQrtr, hook, context);
+    gServiceHook = hook;
+    gServiceHookCtx = context;
+    qcom_qrtr_set_service_hook(&gQrtr, serviceDispatch, NULL);
 }
 
 void sheng_qrtr_set_data_hook(QcomQrtrReceive hook, void *context)
@@ -168,9 +182,13 @@ void sheng_qrtr_start(void)
 {
     static const ShengAdspClient client = {linkState, linkReceive};
     __atomic_store_n(&gServlocAns, 0u, __ATOMIC_RELEASE);
+    gServiceHook = NULL;
+    gServiceHookCtx = NULL;
     qcom_qrtr_init(&gQrtr, kLocalNode, send, NULL);
+    qcom_qrtr_set_service_hook(&gQrtr, serviceDispatch, NULL);
     qcom_qrtr_add_service(&gQrtr, QCOM_SERVLOC_SERVICE, QCOM_SERVLOC_INSTANCE, kLocatorPort, locator, NULL);
     if (&sheng_als_attach) sheng_als_attach();
+    if (&sheng_imu_init) sheng_imu_init();
     if (&sheng_als_enabled && sheng_als_enabled()) {
         if (&sheng_tftp_attach) sheng_tftp_attach();
         if (&sheng_fastrpc_start) sheng_fastrpc_start();

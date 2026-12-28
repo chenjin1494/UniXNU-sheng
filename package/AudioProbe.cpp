@@ -80,6 +80,7 @@ extern "C" {volatile int32_t native_mic_stats[16];}
 // SoundWire clock pin configuration, the slew register
 extern "C" {volatile uint32_t native_mic_regs[16];}
 extern "C" {volatile uint64_t native_audio_pa;}   // the DSP period buffer
+extern "C" {volatile uint32_t native_audio_ring_peak;}   // max pre-Q15 sample magnitude consumed from NativeIOA2 speaker_ring
 extern "C" {
 volatile uint32_t sheng_audio_mic_active;   // 1 while microphone capture stream is active
 volatile uint32_t sheng_audio_muted;        // 1 while HAL output mute control is active
@@ -155,6 +156,50 @@ void cacheClean(const void *p, size_t len) {
         __asm__ volatile("dc cvac, %0" :: "r"(a) : "memory");
     __asm__ volatile("dsb sy" ::: "memory");
 }
+// The low audio DMA buffer (0xd0000000) lies outside XNU-managed DRAM, so pmap maps
+// kIOMapWriteCombineCache as Device-GRE (ATTRINDX 7 = 0x0C) rather than Normal-NC.
+// Avoid libc memset/memcpy (bcopy.s stnp / dc zva are invalid on Device-GRE): write via
+// aligned volatile stores, then finish with cacheClean() (dc cvac + dsb sy) for ADSP PoC visibility.
+__attribute__((noinline))
+void zeroDspBuffer(void *dst, size_t len) {
+    const uintptr_t d = reinterpret_cast<uintptr_t>(dst);
+    size_t i = 0;
+    if ((d & 7u) == 0u) {
+        auto *d64 = reinterpret_cast<volatile uint64_t *>(dst);
+        const size_t words = len / sizeof(uint64_t);
+        for (size_t w = 0; w < words; ++w) d64[w] = 0;
+        i = words * sizeof(uint64_t);
+    } else if ((d & 3u) == 0u) {
+        auto *d32 = reinterpret_cast<volatile uint32_t *>(dst);
+        const size_t words = len / sizeof(uint32_t);
+        for (size_t w = 0; w < words; ++w) d32[w] = 0;
+        i = words * sizeof(uint32_t);
+    }
+    auto *d8 = reinterpret_cast<volatile uint8_t *>(dst);
+    for (; i < len; ++i) d8[i] = 0;
+}
+__attribute__((noinline))
+void copyToDspBuffer(void *dst, const void *src, size_t len) {
+    const uintptr_t d = reinterpret_cast<uintptr_t>(dst);
+    const uintptr_t s = reinterpret_cast<uintptr_t>(src);
+    size_t i = 0;
+    if (((d | s) & 7u) == 0u) {
+        auto *d64 = reinterpret_cast<volatile uint64_t *>(dst);
+        const auto *s64 = reinterpret_cast<const uint64_t *>(src);
+        const size_t words = len / sizeof(uint64_t);
+        for (size_t w = 0; w < words; ++w) d64[w] = s64[w];
+        i = words * sizeof(uint64_t);
+    } else if (((d | s) & 3u) == 0u) {
+        auto *d32 = reinterpret_cast<volatile uint32_t *>(dst);
+        const auto *s32 = reinterpret_cast<const uint32_t *>(src);
+        const size_t words = len / sizeof(uint32_t);
+        for (size_t w = 0; w < words; ++w) d32[w] = s32[w];
+        i = words * sizeof(uint32_t);
+    }
+    auto *d8 = reinterpret_cast<volatile uint8_t *>(dst);
+    const auto *s8 = reinterpret_cast<const uint8_t *>(src);
+    for (; i < len; ++i) d8[i] = s8[i];
+}
 uint32_t ioRd(void *ctx, uint32_t reg) {return rd32(reinterpret_cast<uintptr_t>(ctx), reg);}
 void ioWr(void *ctx, uint32_t reg, uint32_t value) {wr32(reinterpret_cast<uintptr_t>(ctx), reg, value);}
 uint32_t smmuRd(void *ctx, unsigned o) {return rd32(reinterpret_cast<uintptr_t>(ctx), o);}
@@ -225,7 +270,15 @@ struct Audio {
     bool hwMuted, wasSleeping;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     NativeIOA2SharedState *ioa2;
-    uint64_t ioa2OutPos;
+    uint32_t ioa2OutEpoch;
+    bool ioa2OutSynced;
+    bool ioa2OutPriming;
+    uint64_t ioa2OutDmaFrames;
+    int64_t ioa2OutReadPos;
+    uint32_t ioa2InEpoch;
+    bool ioa2InSynced;
+    uint64_t ioa2InDmaFrames;
+    uint64_t ioa2InWritePos;
 #endif
 };
 // Allocated at runtime in sheng_audio_probe() (~20.7 KiB) to stay within macOS prelinked __DATA budget.
@@ -419,7 +472,7 @@ bool stockCommand(uint32_t opcode, const uint8_t *payload, uint32_t bytes) {
     if (!length || !ar_oob_begin(&gAudio.configuration, packet, length)) return false;
     gAudio.configuration.bytes = bytes;
     uint8_t *scratch = gAudio.bufferVa + kCfgOffset;
-    memcpy(scratch, payload, bytes);
+    copyToDspBuffer(scratch, payload, bytes);
     cacheClean(scratch, bytes);
     ArAnswer answer;
     bool answered = false;
@@ -717,7 +770,8 @@ bool setupBuffer() {
     gAudio.dspAddr = pa | 1ull << 32;
     gAudio.bufferVa = reinterpret_cast<uint8_t *>(gAudio.low.va);
     native_audio_pa = gAudio.bufferPa;
-    memset(gAudio.bufferVa, 0, kBufferBytes);
+    zeroDspBuffer(gAudio.bufferVa, kBufferBytes);
+    cacheClean(gAudio.bufferVa, kBufferBytes);
     return true;
 }
 
@@ -931,6 +985,15 @@ uint64_t framesNow() {
     const uint64_t now = mach_absolute_time(), anchor = gAudio.ctl->out_anchor_host;
     return now > anchor ? (uint64_t)(((__uint128_t)(now - anchor) << 32) / gAudio.ctl->ticks_per_frame_q32) : 0;
 }
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+// Overflow-safe, 64-bit-only (no __udivti3) conversion of (now - anchor) host ticks to 48 kHz frames.
+uint64_t ioa2FramesSince(uint64_t anchor, uint64_t now) {
+    if (now <= anchor) return 0;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(now - anchor, &ns);
+    return (ns / 1000000000ULL) * kRate + ((ns % 1000000000ULL) * kRate) / 1000000000ULL;
+}
+#endif
 
 // [audio-sync]: playback resyncs, the least and most drift of playback from its steady lead (frames), capture resyncs.
 extern "C" {volatile int32_t native_audio_sync[5] = {0, 0x7fffffff, -0x7fffffff, 0, 0};}
@@ -996,57 +1059,95 @@ void syncCapture() {
 // of the period, so a period can wrap; outside the test tone the frames taken are cleared, so a frame the plug-in did not write in time
 // plays as silence instead of what the ring held one turn earlier (i531: periods past the ring's end read beyond it).
 bool submit(uint64_t n) {
+    static_assert(SHENG_AUDIO_PERIOD_FRAMES * kChannels == 960u, "audio stack staging buffer size");
     uint8_t b[GPR_MAX_PACKET];
     uint32_t slot;
     if (gAudio.token == UINT32_MAX || !ar_stream_reserve(&gAudio.playback, nextToken(), &slot)) return false;
     const uint32_t pFrames = gAudio.periodFrames, pBytes = gAudio.periodBytes;
     int16_t *dst = reinterpret_cast<int16_t *>(gAudio.bufferVa + slot * pBytes);
     const uint32_t at = (uint32_t)((n * pFrames) % kRingFrames), head = kRingFrames - at < pFrames ? kRingFrames - at : pFrames;
-    if (gAudio.priming) memset(dst, 0, pBytes);
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-    else if (!gAudio.tone && gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) && gAudio.ioa2->speaker_ring) {
-        const uint32_t q15 = native_ioa2_volume_q15(__atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED));
-        const int16_t *ring = gAudio.ioa2->speaker_ring;
-        const uint64_t pos = gAudio.ioa2OutPos;
-        for (uint32_t i = 0; i < pFrames; ++i) {
-            const uint32_t idx = (uint32_t)((pos + i) % NATIVE_IOA2_RING_FRAMES) * kChannels;
-            dst[2 * i]     = (int16_t)(((int32_t)ring[idx]     * (int32_t)q15) >> 15);
-            dst[2 * i + 1] = (int16_t)(((int32_t)ring[idx + 1] * (int32_t)q15) >> 15);
-        }
-        gAudio.ioa2OutPos = pos + pFrames;
-    }
+    const bool ioa2Priming = gAudio.ioa2OutPriming;
+#else
+    const bool ioa2Priming = false;
 #endif
-    else {
-        memcpy(dst, gAudio.out + at * kChannels, head * kChannels * 2);
-        if (head < pFrames) memcpy(dst + head * kChannels, gAudio.out, (pFrames - head) * kChannels * 2);
-    }
-    if (!gAudio.stockGraphs && !gAudio.tone && !gAudio.priming) {
-        sheng_fb_eq_process(&gAudio.legacyEq, dst, pFrames);
-    }
-    if (!gAudio.tone && !gAudio.priming) {
-        memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
-        if (head < pFrames) memset(gAudio.out, 0, (pFrames - head) * kChannels * 2);
-        __atomic_store_n(&gAudio.ctl->out_consumed, (n + 1) * pFrames, __ATOMIC_RELEASE);
-        // Late: the audio server is running and had not written the period yet (the five seconds kept after a stop do not count).
-        uint64_t recent = 0;
-        nanoseconds_to_absolutetime(100000000ULL, &recent);
-        if ((gAudio.want & ShengAudioOutputRunning) && mach_absolute_time() - gAudio.ctl->out_written_host < recent &&
-            gAudio.ctl->out_written < (n + 1) * pFrames) {
-            gAudio.ctl->out_late = gAudio.ctl->out_late + 1;
+    if (gAudio.priming || ioa2Priming) {
+        zeroDspBuffer(dst, pBytes);
+    } else {
+        alignas(8) int16_t tmp[SHENG_AUDIO_PERIOD_FRAMES * kChannels];
+        if (pFrames > SHENG_AUDIO_PERIOD_FRAMES || pBytes > sizeof tmp) {
+            ar_stream_cancel(&gAudio.playback, slot); gAudio.outputFault = true; return false;
         }
-        // A hole: a period the plug-in had written past that still holds 64 silent frames in a row while sound was playing.
-        else if ((gAudio.want & ShengAudioOutputRunning) && gAudio.ctl->out_written >= (n + 1) * pFrames) {
-            uint32_t run = 0, longest = 0, loud = 0;
+        bool useIoa2 = false;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+        if (!gAudio.tone && gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) && gAudio.ioa2->speaker_ring) {
+            useIoa2 = true;
+            __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            const uint32_t q15 = native_ioa2_volume_q15(__atomic_load_n(&gAudio.ioa2->speaker_volume, __ATOMIC_RELAXED));
+            int16_t *ring = gAudio.ioa2->speaker_ring;
+            const int64_t readPos = gAudio.ioa2OutReadPos;
+            uint32_t rawPeak = 0;
             for (uint32_t i = 0; i < pFrames; ++i) {
-                const bool quiet = dst[2 * i] == 0 && dst[2 * i + 1] == 0;
-                run = quiet ? run + 1 : 0;
-                if (run > longest) longest = run;
-                if (!quiet) loud++;
+                const int64_t f = readPos + (int64_t)i;
+                if (f < 0) {
+                    tmp[2 * i] = 0;
+                    tmp[2 * i + 1] = 0;
+                } else {
+                    const uint32_t idx = (uint32_t)((uint64_t)f % NATIVE_IOA2_RING_FRAMES) * kChannels;
+                    const int32_t l = ring[idx];
+                    const int32_t r = ring[idx + 1];
+                    ring[idx] = 0;
+                    ring[idx + 1] = 0;
+                    const uint32_t ml = l < 0 ? (uint32_t)(-l) : (uint32_t)l;
+                    const uint32_t mr = r < 0 ? (uint32_t)(-r) : (uint32_t)r;
+                    if (ml > rawPeak) rawPeak = ml;
+                    if (mr > rawPeak) rawPeak = mr;
+                    tmp[2 * i]     = (int16_t)((l * (int32_t)q15) >> 15);
+                    tmp[2 * i + 1] = (int16_t)((r * (int32_t)q15) >> 15);
+                }
             }
-            const uint32_t holeRun = pFrames >= 96 ? 64u : pFrames / 2;
-            if (longest >= holeRun && loud) gAudio.ctl->out_holes = gAudio.ctl->out_holes + 1;
+            if (rawPeak > __atomic_load_n(&native_audio_ring_peak, __ATOMIC_RELAXED)) {
+                __atomic_store_n(&native_audio_ring_peak, rawPeak, __ATOMIC_RELAXED);
+            }
+            gAudio.ioa2OutReadPos = readPos + (int64_t)pFrames;
         }
-        notePeak(dst, pFrames * kChannels, 0);
+#endif
+        if (!useIoa2) {
+            memcpy(tmp, gAudio.out + at * kChannels, head * kChannels * 2);
+            if (head < pFrames) memcpy(tmp + head * kChannels, gAudio.out, (pFrames - head) * kChannels * 2);
+        }
+        // Run fallback biquad EQ and peak/hole analysis in cached stack memory before one sequential copy to DSP DRAM.
+        if (!gAudio.stockGraphs && !gAudio.tone) {
+            sheng_fb_eq_process(&gAudio.legacyEq, tmp, pFrames);
+        }
+        if (!gAudio.tone) {
+            if (!useIoa2) {
+                memset(gAudio.out + at * kChannels, 0, head * kChannels * 2);
+                if (head < pFrames) memset(gAudio.out, 0, (pFrames - head) * kChannels * 2);
+                __atomic_store_n(&gAudio.ctl->out_consumed, (n + 1) * pFrames, __ATOMIC_RELEASE);
+                // Late: the audio server is running and had not written the period yet (the five seconds kept after a stop do not count).
+                uint64_t recent = 0;
+                nanoseconds_to_absolutetime(100000000ULL, &recent);
+                if ((gAudio.want & ShengAudioOutputRunning) && mach_absolute_time() - gAudio.ctl->out_written_host < recent &&
+                    gAudio.ctl->out_written < (n + 1) * pFrames) {
+                    gAudio.ctl->out_late = gAudio.ctl->out_late + 1;
+                }
+                // A hole: a period the plug-in had written past that still holds 64 silent frames in a row while sound was playing.
+                else if ((gAudio.want & ShengAudioOutputRunning) && gAudio.ctl->out_written >= (n + 1) * pFrames) {
+                    uint32_t run = 0, longest = 0, loud = 0;
+                    for (uint32_t i = 0; i < pFrames; ++i) {
+                        const bool quiet = tmp[2 * i] == 0 && tmp[2 * i + 1] == 0;
+                        run = quiet ? run + 1 : 0;
+                        if (run > longest) longest = run;
+                        if (!quiet) loud++;
+                    }
+                    const uint32_t holeRun = pFrames >= 96 ? 64u : pFrames / 2;
+                    if (longest >= holeRun && loud) gAudio.ctl->out_holes = gAudio.ctl->out_holes + 1;
+                }
+            }
+            notePeak(tmp, pFrames * kChannels, 0);
+        }
+        copyToDspBuffer(dst, tmp, pBytes);
     }
     cacheClean(dst, pBytes);
     if (!send(b, ar_write_endpoint(b, sizeof b, kPort, gAudio.token, gAudio.playback.endpoint,
@@ -1110,6 +1211,16 @@ void startOutput() {
     gAudio.statusRead = false;
     gAudio.running = true;
     gAudio.priming = gAudio.stockGraphs;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    // Pre-queue inFlightMax slots as clean silence instead of advancing the IOA2 ring cursor
+    // ahead of CoreAudio's mSampleTime; the first non-priming WRITE_DONE anchors DMA & readPos.
+    gAudio.ioa2OutSynced = false;
+    gAudio.ioa2OutEpoch = 0;
+    gAudio.ioa2OutDmaFrames = 0;
+    gAudio.ioa2OutReadPos = 0;
+    gAudio.ioa2OutPriming = (!gAudio.tone && gAudio.ioa2 &&
+                             __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE) != 0u);
+#endif
     gAudio.hwMuted = wantMuted;
     gAudio.outputFault = false;
     gAudio.outputProgress = nowMs();
@@ -1147,6 +1258,13 @@ void stopOutput() {
     const bool failed = gAudio.outputFault;
     gAudio.running = false;
     gAudio.priming = false;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    gAudio.ioa2OutSynced = false;
+    gAudio.ioa2OutEpoch = 0;
+    gAudio.ioa2OutDmaFrames = 0;
+    gAudio.ioa2OutReadPos = 0;
+    gAudio.ioa2OutPriming = false;
+#endif
     gAudio.hwMuted = false;
     ar_stream_retire(&gAudio.playback);
     gAudio.inFlight = 0;
@@ -1215,6 +1333,12 @@ void startInput() {
     memset(gAudio.in, 0, kRingFrames * 2);
     gAudio.capNext = gAudio.capDone = 0;
     gAudio.capInFlight = 0;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    gAudio.ioa2InSynced = false;
+    gAudio.ioa2InEpoch = 0;
+    gAudio.ioa2InDmaFrames = 0;
+    gAudio.ioa2InWritePos = 0;
+#endif
     gAudio.inputFault = false;
     gAudio.inputProgress = nowMs();
     if (!ar_stream_begin(&gAudio.capture, gAudio.dspAddr + kCapOffset, gAudio.capBytes, kCapSlots, captureMapHandle(),
@@ -1232,6 +1356,12 @@ void stopInput() {
     gAudio.capturing = false;
     ar_stream_retire(&gAudio.capture);
     gAudio.capInFlight = 0;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    gAudio.ioa2InSynced = false;
+    gAudio.ioa2InEpoch = 0;
+    gAudio.ioa2InDmaFrames = 0;
+    gAudio.ioa2InWritePos = 0;
+#endif
     uint8_t b[GPR_MAX_PACKET];
     bool stopped = true;
     for (uint32_t sg : kMicDown)
@@ -1261,8 +1391,37 @@ void captured(const ArAnswer &a, uint32_t slot) {
     for (uint32_t i = 0; i < count; ++i) gAudio.in[(t + i) % kRingFrames] = src[i];
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     if (gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->mic_running, __ATOMIC_ACQUIRE) && gAudio.ioa2->mic_ring) {
-        for (uint32_t i = 0; i < count; ++i) gAudio.ioa2->mic_ring[(t + i) % NATIVE_IOA2_RING_FRAMES] = src[i];
-        native_ioa2_on_input_dma(gAudio.ctl->in_frames + count, mach_absolute_time());
+        const uint32_t epoch = __atomic_load_n(&gAudio.ioa2->input_epoch, __ATOMIC_ACQUIRE);
+        uint64_t now = 0;
+        uint32_t skip = 0;
+        if (!gAudio.ioa2InSynced || epoch != gAudio.ioa2InEpoch) {
+            native_ioa2_audio_tick();
+            const uint64_t anchor = __atomic_load_n(&gAudio.ioa2->mic_anchor_host, __ATOMIC_ACQUIRE);
+            now = mach_absolute_time();
+            const uint64_t sNow = ioa2FramesSince(anchor, now);
+            gAudio.ioa2InEpoch = epoch;
+            gAudio.ioa2InSynced = true;
+            gAudio.ioa2InDmaFrames = sNow;
+            if (sNow >= count) {
+                gAudio.ioa2InWritePos = sNow - count;
+            } else {
+                gAudio.ioa2InWritePos = 0;
+                skip = count - (uint32_t)sNow;
+            }
+        } else {
+            now = mach_absolute_time();
+            gAudio.ioa2InDmaFrames += count;
+        }
+        const uint64_t wPos = gAudio.ioa2InWritePos;
+        const uint32_t writeCount = count - skip;
+        for (uint32_t i = 0; i < writeCount; ++i) {
+            gAudio.ioa2->mic_ring[(wPos + i) % NATIVE_IOA2_RING_FRAMES] = src[skip + i];
+        }
+        __atomic_thread_fence(__ATOMIC_RELEASE);
+        gAudio.ioa2InWritePos = wPos + writeCount;
+        native_ioa2_on_input_dma(gAudio.ioa2InDmaFrames, now);
+    } else if (gAudio.ioa2) {
+        gAudio.ioa2InSynced = false;
     }
 #endif
     if (count) notePeak(src, count, 16);
@@ -1289,8 +1448,29 @@ void handle(const ArAnswer &a) {
         gAudio.done++;
         gAudio.ctl->out_frames = (gAudio.done - gAudio.first) * gAudio.periodFrames;
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-        if (gAudio.ioa2 && __atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE)) {
-            native_ioa2_on_output_dma(NATIVE_IOA2_ROUTE_SPEAKER, gAudio.ctl->out_frames, mach_absolute_time());
+        if (!gAudio.priming && !gAudio.tone && gAudio.ioa2) {
+            if (__atomic_load_n(&gAudio.ioa2->speaker_running, __ATOMIC_ACQUIRE)) {
+                const uint32_t epoch = __atomic_load_n(&gAudio.ioa2->output_epoch, __ATOMIC_ACQUIRE);
+                uint64_t now = 0;
+                if (!gAudio.ioa2OutSynced || epoch != gAudio.ioa2OutEpoch) {
+                    native_ioa2_audio_tick();
+                    const uint64_t anchor = __atomic_load_n(&gAudio.ioa2->speaker_anchor_host, __ATOMIC_ACQUIRE);
+                    now = mach_absolute_time();
+                    const uint64_t sNow = ioa2FramesSince(anchor, now);
+                    gAudio.ioa2OutEpoch = epoch;
+                    gAudio.ioa2OutSynced = true;
+                    gAudio.ioa2OutDmaFrames = sNow;
+                    gAudio.ioa2OutReadPos = (int64_t)sNow - 2 * (int64_t)gAudio.periodFrames;
+                    gAudio.ioa2OutPriming = false;
+                } else {
+                    now = mach_absolute_time();
+                    gAudio.ioa2OutDmaFrames += gAudio.periodFrames;
+                }
+                native_ioa2_on_output_dma(NATIVE_IOA2_ROUTE_SPEAKER, gAudio.ioa2OutDmaFrames, now);
+            } else {
+                gAudio.ioa2OutSynced = false;
+                gAudio.ioa2OutPriming = false;
+            }
         }
 #endif
         if (gAudio.running && !gAudio.outputFault) {
@@ -1950,20 +2130,46 @@ bool micBringUp() {
     return true;
 }
 
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+extern "C" void sheng_audio_ioa2_state_change(void *) {
+    wakeAudioLoop();
+}
+#endif
+
+static void sheng_audio_ioa2_endpoint_active(void *ctx, uint32_t, bool) {
+    sheng_audio_ioa2_state_change(ctx);
+}
+
 bool publishService() {
 #if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
     // Pure-kernel IOAudio2Device path for iPadOS 27 (zero userspace HAL plugins).
     NativeIOA2Config cfg;
     native_ioa2_config_init_defaults(&cfg);
-    native_ioa2_config_set_slew_19_2mhz(&cfg);
+    // Only apply the 19.2 MHz ZTS startup slew when the host timebase is actually 19.2 MHz
+    // (1e9 * denom / numer == 19.2e6, i.e. 625 * denom == 12 * numer), not when scaled to 24 MHz.
+    mach_timebase_info_data_t tb = {};
+    clock_timebase_info(&tb);
+    if (tb.numer != 0u && static_cast<uint64_t>(tb.denom) * 625ULL == static_cast<uint64_t>(tb.numer) * 12ULL) {
+        native_ioa2_config_set_slew_19_2mhz(&cfg);
+    }
     cfg.initial_route = NATIVE_IOA2_ROUTE_SPEAKER;
     cfg.endpoint_mask = NATIVE_IOA2_EP_SPEAKER | (gAudio.micReady ? NATIVE_IOA2_EP_MIC : 0u);
     cfg.speaker_channels = SHENG_AUDIO_OUT_CHANNELS;
     cfg.mic_channels = SHENG_AUDIO_IN_CHANNELS;
     cfg.manufacturer = "Apple";
+    cfg.on_endpoint_active = sheng_audio_ioa2_endpoint_active;
+    cfg.on_endpoint_active_ctx = nullptr;
     if (native_ioa2_audio_publish(&cfg) == 0) {
         gAudio.ioa2 = native_ioa2_audio_state();
-        gAudio.ioa2OutPos = 0;
+        gAudio.ioa2OutEpoch = 0;
+        gAudio.ioa2OutSynced = false;
+        gAudio.ioa2OutPriming = false;
+        gAudio.ioa2OutDmaFrames = 0;
+        gAudio.ioa2OutReadPos = 0;
+        gAudio.ioa2InEpoch = 0;
+        gAudio.ioa2InSynced = false;
+        gAudio.ioa2InDmaFrames = 0;
+        gAudio.ioa2InWritePos = 0;
         return true;
     }
 #endif
@@ -2053,6 +2259,28 @@ extern "C" void sheng_audio_sleep_quiesce(void) {
 // The plug-in's record of unanswered properties (ShengAudioDiag in the control page), for the log.
 extern "C" const ShengAudioDiag *sheng_audio_diag(void) {
     return (gAudioStorage && gAudio.ctl) ? reinterpret_cast<const ShengAudioDiag *>(reinterpret_cast<const uint8_t *>(gAudio.ctl) + SHENG_AUDIO_DIAG_OFFSET) : nullptr;
+}
+
+// Read-only snapshot of NativeIOA2SharedState and pre-Q15 ring PCM peak for kern.unixnu_audio_diag.
+// Layout: [0] published, [1] speaker_running, [2] speaker_volume, [3] speaker_starts, [4] output_epoch,
+//         [5] mic_running, [6] mic_starts, [7] input_epoch, [8] ring_peak, [9] ioa2_active.
+extern "C" void sheng_audio_ioa2_diag_snapshot(uint32_t out[10]) {
+    if (!out) return;
+    for (unsigned i = 0; i < 10u; ++i) out[i] = 0;
+#if defined(SHENG_NATIVE_IOA2_AUDIO) && SHENG_NATIVE_IOA2_AUDIO && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    out[8] = __atomic_load_n(&native_audio_ring_peak, __ATOMIC_RELAXED);
+    if (!gAudioStorage || !gAudio.ioa2) return;
+    const NativeIOA2SharedState *s = gAudio.ioa2;
+    out[0] = __atomic_load_n(&s->published, __ATOMIC_ACQUIRE);
+    out[1] = __atomic_load_n(&s->speaker_running, __ATOMIC_ACQUIRE);
+    out[2] = __atomic_load_n(&s->speaker_volume, __ATOMIC_RELAXED);
+    out[3] = __atomic_load_n(&s->speaker_starts, __ATOMIC_RELAXED);
+    out[4] = __atomic_load_n(&s->output_epoch, __ATOMIC_ACQUIRE);
+    out[5] = __atomic_load_n(&s->mic_running, __ATOMIC_ACQUIRE);
+    out[6] = __atomic_load_n(&s->mic_starts, __ATOMIC_RELAXED);
+    out[7] = __atomic_load_n(&s->input_epoch, __ATOMIC_ACQUIRE);
+    out[9] = 1u;
+#endif
 }
 
 extern "C" IOBufferMemoryDescriptor *sheng_audio_memory(uint32_t type) {

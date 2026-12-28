@@ -42,10 +42,8 @@ extern "C" {
 #include "TouchBoard.h"
 #include "KeyboardTrace.h"
 #include "KeyboardLink.h"
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
 #include "LidClamshell.h"
-#endif
 }
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -527,7 +525,6 @@ bool displayBlanked() {
 }
 
 void tickleUserActivity(uint64_t now) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     Keyboard *kb = gKb;
     if (kb->lid || kb->tablet) return;
     if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
@@ -536,9 +533,6 @@ void tickleUserActivity(uint64_t now) {
         kb->lastUserActivityMs = now ? now : 1;
         root->requestUserActive(kb->hid ? kb->hid : static_cast<IOService *>(root), "sheng keyboard");
     }
-#else
-    (void)now;
-#endif
 }
 
 // The controller's side of the input state: touchpad reports, indicator LEDs and the backlight.
@@ -639,9 +633,7 @@ void resumeCover() {
     native_keyboard_stats[8] = native_keyboard_stats[8] & ~2;
 }
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 lid_clamshell gClamshell = LID_CLAMSHELL_INIT;   // the keyboard thread's only
-#endif
 }  // namespace
 extern "C" void sheng_touch_lid_changed(void) __attribute__((weak_import));
 extern "C" void sheng_sleep_note_lid_state(bool closed) __attribute__((weak_import)); // ShengSleep.cpp
@@ -653,9 +645,6 @@ void publishLid(bool closed, bool changed) {
     if (changed && sheng_sleep_note_lid_state) sheng_sleep_note_lid_state(closed);
     if (changed && sheng_touch_lid_changed) sheng_touch_lid_changed();
     if (changed) IOLog("sheng keyboard: lid %s\n", closed ? "closed" : "open");
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-    // macOS's power manager follows the lid (LidClamshell.h): closed, WindowServer turns the built-in display off. The root domain
-    // queues the message, so this thread does not wait on it.
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root) return;
     // Defer even bare kIOPMClamshellOpened while sleeping with WakeOnClamshell=0 so IOPMrootDomain's
@@ -673,9 +662,8 @@ void publishLid(bool closed, bool changed) {
     const uint32_t openMsg = lid_clamshell_open_notification(kIOPMClamshellOpened, kSetValue, wakeOnLid);
     root->receivePowerNotification(message == LidClamshellClosed ? kIOPMClamshellClosed : openMsg);
     IOLog("sheng keyboard: clamshell %s sent to the power manager\n", message == LidClamshellClosed ? "closed" : "open");
-    // macOS leaves the built-in panel to the clamshell sleep, and the panel has no power switch: the backlight driver darkens it (LidClamshell.h).
+    // Leave the built-in panel to the clamshell sleep, and the panel has no power switch: the backlight driver darkens it (LidClamshell.h).
     if (sheng_backlight_lid) sheng_backlight_lid(message == LidClamshellClosed);
-#endif
 }
 
 void readHall() {

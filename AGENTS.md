@@ -47,9 +47,33 @@ statements and ordinary punctuation.
 
 ## Porting record
 
+## Device Boot & Flashing Safety Rules (Mandatory)
+
+- **Never use `fastboot boot`** for UniXNU/UEFI images; **only boot UniXNU/UEFI by flashing `boot_b`**.
+- **Exception for `fastboot-boot-only` Linux images**: `fastboot-boot-only` Linux 镜像（如 `linux-log.img`）可通过 `fastboot boot` 启动，且**严禁**刷入 `boot_b`（ABL 会叠加 `vendor_boot_b`/`dtbo_b`，导致主线 USB gadget 与自动退回 fastboot 失效）。常规读取上一轮 XNU `BootLog` 仍优先通过 UEFI `ShengUsbLogDxe`。
+- **Never touch `dtbo_b`** (do not flash, erase, or modify `dtbo_b`).
+- **Never flash, erase, or modify any partition or content on `slot_a`** (all `*_a` partitions must remain completely untouched).
+
 Read the device's `porting.toml` and the
 [record guide](https://unixnu.com/porting/records) before implementation.
 For storage, also read the [UFS guide](https://unixnu.com/porting/ufs).
 Update each affected area's findings or evidence with its code change.
 The documentation site renders this same record. Follow its schema and
 completion levels for both maintainer and agent work.
+
+## Documentation & Tracking Update Rules (Mandatory)
+
+- **Every time code is modified**, update all four of the following in the same task (plus any affected submodule `README.md`):
+  - `README.md` (and `README.zh-CN.md` when status/behavior changes)
+  - `porting.toml` (update the affected area's `findings` / `evidence`; validate with `tomllib`)
+  - `TRACKING.md` (record known issues, pending-verification fixes, TODOs, and move verified items to completed with evidence)
+  - `tools/unattended-console/features.toml` (register any new/changed `sysctl`, host check, build action, or shell preset; validate with `python3 scripts/check-console-sync.py`)
+
+## Local Build Arguments (Mandatory)
+
+- When running `./unixnu payload`, `./unixnu bootimg`, or `./unixnu kernel` locally for `sheng` iPadOS 27.3.1 (`24C101`), always pass:
+  - `--uefi /Users/chenjin1494/Documents/UniXNU/uefi-sheng`
+  - `--ipsw /Users/chenjin1494/Documents/UniXNU/iPad17,1,iPad17,2,iPad17,3,iPad17,4_27.3.1_24C101_Restore.ipsw`
+  - `--os ipados-27.3.1-24C101`
+  - `--unique-chip-id 00000001` (for `payload`)
+  - For `payload`, reuse clean base inputs `runtime/gpuaddon.bin` and `runtime/owner-trust.bundle` (never pass an already-merged `firmware-stage-video-firmware-addon.bin` or `bluetooth-owner-trust.bundle` back into `--gpu-addon` / `--owner-trust-cache`).

@@ -16,17 +16,93 @@ struct MockRegs {
     std::unordered_map<uint32_t, uint32_t> mdss;
     std::unordered_map<uint32_t, uint32_t> mdp;
     std::unordered_map<uint32_t, uint32_t> dsi[2];
+    std::unordered_map<uint32_t, uint32_t> vbif;
     uint64_t ticks = 1000u;
     uint32_t hbb = 15u;
     uint32_t barriers = 0u;
+    bool wbAutoComplete = true;
+    uint32_t wbStartCount = 0u;
+    uint32_t wbTeardownStartCount = 0u;
+    uint32_t wbResetCount = 0u;
+    uint32_t wbSnapWbFmt = 0u;
+    uint32_t wbSnapWbPack = 0u;
+    uint32_t wbSnapWbDst0 = 0u;
+    uint32_t wbSnapWbStride = 0u;
+    uint32_t wbSnapWbMux = 0u;
+    uint32_t wbSnapWbClk = 0u;
+    uint32_t wbSnapCtl2Active = 0u;
+    uint32_t wbSnapCtl2Fetch = 0u;
+    uint32_t wbSnapCtl2Merge = 0u;
+    uint32_t wbSnapCtl2Flush = 0u;
+    uint32_t wbSnapCtl2Lm2Ext2 = 0u;
+    uint32_t wbSnapCtl2Lm3Ext2 = 0u;
+    uint32_t wbSnapCtl2Lm2Ext3 = 0u;
+    uint32_t wbSnapCtl2Lm3Ext3 = 0u;
+    uint32_t wbSnapCtl2Lm2Ext4 = 0u;
+    uint32_t wbSnapCtl2Lm3Ext4 = 0u;
+    uint32_t wbSnapDma2Src0 = 0u;
+    uint32_t wbSnapDma2Src2 = 0u;
+    uint32_t wbSnapDma3OutXy = 0u;
+    uint32_t wbSnapLm3OpMode = 0u;
+    uint32_t wbSnapMerge3dMode = 0u;
+    bool intrEnTouched = false;
 };
 
 uint32_t mRdMdss(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdss[o]; }
 void     mWrMdss(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdss[o] = v; }
 uint32_t mRdMdp(void *c, uint32_t o) { auto *m = static_cast<MockRegs *>(c); return m->mdp[o]; }
-void     mWrMdp(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->mdp[o] = v; }
+void     mWrMdp(void *c, uint32_t o, uint32_t v) {
+    auto *m = static_cast<MockRegs *>(c);
+    if (o == 0x0010u) m->intrEnTouched = true; // MDP_INTR_EN must never be written by WB_2!
+    if (o == kMdpIntrClear) {
+        m->mdp[kMdpIntrStatus] &= ~v;
+        return;
+    }
+    m->mdp[o] = v;
+    const uint32_t ctl2 = sm8550_dpu9::ctlBase(2u);
+    if (o == ctl2 + kCtlStart && (v & 1u)) {
+        if (m->mdp[ctl2 + kCtlWbActive] == 0u) {
+            ++m->wbTeardownStartCount;
+            return;
+        }
+        ++m->wbStartCount;
+        m->wbSnapWbFmt = m->mdp[kWb2Base + kWbDstFormat];
+        m->wbSnapWbPack = m->mdp[kWb2Base + kWbDstPackPattern];
+        m->wbSnapWbDst0 = m->mdp[kWb2Base + kWbDst0Addr];
+        m->wbSnapWbStride = m->mdp[kWb2Base + kWbDstYstride0];
+        m->wbSnapWbMux = m->mdp[kWb2Base + kWbMux];
+        m->wbSnapWbClk = m->mdp[kWb2Base + kWbClkCtrl];
+        m->wbSnapCtl2Active = m->mdp[ctl2 + kCtlWbActive];
+        m->wbSnapCtl2Fetch = m->mdp[ctl2 + sm8550_dpu9::kCtlFetchPipeActive];
+        m->wbSnapCtl2Merge = m->mdp[ctl2 + kCtlMerge3dActive];
+        m->wbSnapCtl2Flush = m->mdp[ctl2 + sm8550_dpu9::kCtlFlush];
+        m->wbSnapCtl2Lm2Ext2 = m->mdp[ctl2 + kCtlLayerExt2Reg + 2u * 4u];
+        m->wbSnapCtl2Lm3Ext2 = m->mdp[ctl2 + kCtlLayerExt2Reg + 3u * 4u];
+        m->wbSnapCtl2Lm2Ext3 = m->mdp[ctl2 + kCtlLayerExt3Reg + 2u * 4u];
+        m->wbSnapCtl2Lm3Ext3 = m->mdp[ctl2 + kCtlLayerExt3Reg + 3u * 4u];
+        m->wbSnapCtl2Lm2Ext4 = m->mdp[ctl2 + kCtlLayerExt4Reg + 2u * 4u];
+        m->wbSnapCtl2Lm3Ext4 = m->mdp[ctl2 + kCtlLayerExt4Reg + 3u * 4u];
+        m->wbSnapDma2Src0 = m->mdp[sm8550_dpu9::dmaBase(2u) + sm8550_dpu9::kSsppSrc0Addr];
+        m->wbSnapDma2Src2 = m->mdp[sm8550_dpu9::dmaBase(2u) + sm8550_dpu9::kSsppSrc2Addr];
+        m->wbSnapDma3OutXy = m->mdp[sm8550_dpu9::dmaBase(3u) + sm8550_dpu9::kSsppOutXy];
+        m->wbSnapLm3OpMode = m->mdp[sm8550_dpu9::lmBase(3u) + sm8550_dpu9::kLmOpMode];
+        m->wbSnapMerge3dMode = m->mdp[kMerge3d1Base + kMerge3dMode];
+        // Model SM8550 hardware: WB_2_DONE ONLY asserts when DMA_2/DMA_3 are staged in the real
+        // CTL_LAYER_EXT2 (0x70+lm*4) registers and CTL_LAYER_EXT3 (VIG0..3 REC1) is 0!
+        const bool ext2Valid = (m->wbSnapCtl2Lm2Ext2 == 0x22u && m->wbSnapCtl2Lm3Ext2 == 0x22u &&
+                                m->wbSnapCtl2Lm2Ext3 == 0u && m->wbSnapCtl2Lm3Ext3 == 0u);
+        if (m->wbAutoComplete && ext2Valid) {
+            m->mdp[kMdpIntrStatus] |= kMdpIntrWb2DoneBit;
+        }
+    } else if (o == ctl2 + kCtlSwReset && (v & 1u)) {
+        ++m->wbResetCount;
+        m->mdp[o] = 0u; // reset completes
+    }
+}
 uint32_t mRdDsi(void *c, unsigned i, uint32_t o) { return static_cast<MockRegs *>(c)->dsi[i][o]; }
 void     mWrDsi(void *c, unsigned i, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->dsi[i][o] = v; }
+uint32_t mRdVbif(void *c, uint32_t o) { return static_cast<MockRegs *>(c)->vbif[o]; }
+void     mWrVbif(void *c, uint32_t o, uint32_t v) { static_cast<MockRegs *>(c)->vbif[o] = v; }
 uint64_t mNow(void *c) { return ++static_cast<MockRegs *>(c)->ticks; }
 uint32_t mHbb(void *c) { return static_cast<MockRegs *>(c)->hbb; }
 void     mBar(void *c) { ++static_cast<MockRegs *>(c)->barriers; }
@@ -43,7 +119,7 @@ int main() {
     mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcFormat] = 0x237ffu;
     mock.mdp[sm8550_dpu9::vigBase(0u) + sm8550_dpu9::kSsppSrcUnpackPat] = 0x03020001u;
 
-    gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar};
+    gDpu9.io = {&mock, mRdMdss, mWrMdss, mRdMdp, mWrMdp, mRdDsi, mWrDsi, mNow, mHbb, mBar, mRdVbif, mWrVbif};
     const NativeDpuBackendOps *ops = sheng_dpu9_backend_ops();
     assert(nativeDpuBackendOpsValid(ops));
     assert(ops->start(ops->context, 3048u, 2032u, 120u));

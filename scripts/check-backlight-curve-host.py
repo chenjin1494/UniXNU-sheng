@@ -21,7 +21,7 @@ def function(name):
     return source[start:end]
 
 
-const_start = source.index('#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX\nconstexpr uint32_t kMinNits')
+const_start = source.index('constexpr uint32_t kMinNits')
 const_end = source.index('\nconstexpr uint32_t kStepMs', const_start)
 constants = source[const_start:const_end]
 
@@ -41,9 +41,8 @@ static void check(bool ok, const char *message) {
     if (!ok) { fprintf(stderr, "FAIL: %s\n", message); exit(1); }
 }
 int main() {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     check(kMinNits == 1 && kMinMilliNits == 1355 && kMidNits == 114 && kMaxNits == 500 && kMinLevel == 100 && kMaxLevel == 2047,
-          "macOS 17-step SharkyWoA-aligned curve endpoints");
+          "shared 17-step SharkyWoA-aligned curve endpoints");
     // 17-entry marketing table aligned 1:1 with SharkyWoA g_PctToDbv[101] (linear DBV 100..2047).
     static const uint32_t kSharkyDbv[17] = {
         100, 222, 343, 465, 587, 708, 830, 952, 1074, 1195, 1317, 1439, 1560, 1682, 1804, 1925, 2047
@@ -142,22 +141,6 @@ int main() {
           milliNitsForLevel(2047) == 500000, "exact 100 + blc2 5-point millinits");
     const int nits[] = {0, 2, 15, 39, 100, 140, 265, 500};
     for (int value : nits) printf("%d nits -> level %u\n", value, levelForNits(value << 16));
-#else
-    check(kMinNits == 2 && kMidNits == 140 && kMaxNits == 500 && kMaxLevel == 2047,
-          "preserved iPadOS curve endpoints");
-    check(levelForNits(INT32_MIN) == 0, "iPadOS negative request stays off");
-    check(levelForNits(0) == 0, "iPadOS zero request stays off");
-    check(levelForNits(INT32_MAX) == 2047, "iPadOS oversized request clamps");
-    for (int32_t fixed = 1; fixed <= (501 << 16); fixed += 257) {
-        const uint64_t scale = 500ULL << 16;
-        const uint64_t scaled = ((uint64_t)fixed * 2047 + scale / 2) / scale;
-        const uint32_t original = scaled < 1 ? 1 : scaled > 2047 ? 2047 : (uint32_t)scaled;
-        check(levelForNits(fixed) == original, "iPadOS request matches previous proportional mapping");
-    }
-    for (uint32_t level = 0; level <= 2047; ++level)
-        check(milliNitsForLevel(level) == (uint64_t)level * 500000 / 2047,
-              "iPadOS readback stays unchanged");
-#endif
     printf("PASS: %u backlight curve checks\n", checks);
 }
 '''.replace('CONSTANTS', constants).replace('FUNCTIONS', function('milliNitsForLevel') + '\n' + function('levelForNits'))

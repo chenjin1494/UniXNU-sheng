@@ -16,9 +16,7 @@
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <pexpert/pexpert.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 extern "C" {
 #include "ShengSleep.h"
 #include "TouchBoard.h"
@@ -77,13 +75,10 @@ volatile uint32_t sheng_system_sleeping;
 namespace {
 // Strictly PM-owned sleep generation counter (monotonic non-zero) and packed 64-bit atomic state
 // combining active_sleep_gen (upper 32, 0 while awake) with pending_intent_gen (lower 32).
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 volatile uint32_t gSleepGenSeq;
-#endif
 volatile uint64_t gSleepGenState;
 volatile uint32_t gLidLatestClosed;
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 uint32_t nextSleepGen() {
     uint32_t prev = __atomic_load_n(&gSleepGenSeq, __ATOMIC_ACQUIRE);
     for (;;) {
@@ -93,7 +88,6 @@ uint32_t nextSleepGen() {
         }
     }
 }
-#endif
 }  // namespace
 
 extern "C" void sheng_sleep_note_lid_state(bool closed) {
@@ -118,9 +112,7 @@ extern "C" void sheng_sleep_note_lid_state(bool closed) {
 
 namespace {
 constexpr uint32_t kIo = 0x4, kIntrCfg = 0x8, kIntrStatus = 0xc;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr IOOptionBits kWakeEventSource = 0x1;   // kIOPMWakeEventSource (IOPMPrivate.h)
-#endif
 
 IOMemoryMap *gTlmmMap;
 uintptr_t gTlmm;
@@ -195,7 +187,6 @@ const armcpu_sleep_board gBoard = {prepare, shouldWake, restore, kWakeSpis, size
 int tickSuspend() {return boot_reset_watchdog_sleep_suspend ? boot_reset_watchdog_sleep_suspend() : -1;}
 void tickResume() {if (boot_reset_watchdog_sleep_resume) boot_reset_watchdog_sleep_resume();}
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // The wake sources a sleep can count on: the keyboard probe past its interrupt step (stage 5 and on) holds the TLMM summary, the
 // buttons armed (stage 3) hold the SPMI line.
 bool lidArmed() {return &native_keyboard_stats && native_keyboard_stats[0] >= 5;}
@@ -298,7 +289,6 @@ IOReturn sleepWake(void *, void *, natural_t message, IOService *, void *, vm_si
     }
     return kIOReturnSuccess;   // the notification's returnValue stays 0: acknowledged at once
 }
-#endif
 
 // The probes run before ArmCpu has started (its boot core turns platform sleep on), so registration waits for it, up to a minute.
 void sleepThread(void *, wait_result_t) {
@@ -316,14 +306,12 @@ void sleepThread(void *, wait_result_t) {
     uint32_t psciArg = 0;
     if (!PE_parse_boot_argn("platform-sleep-psci", &psciArg, sizeof psciArg) && armcpu_sleep_psci_control)
         (void)armcpu_sleep_psci_control(1, 0x40000004u);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IONotifier *notifier = nullptr;
     for (unsigned tries = 0; tries <= 240 && !notifier; ++tries) {
         if (IOService::getPMRootDomain()) notifier = registerSleepWakeInterest(sleepWake, nullptr, nullptr);
         if (!notifier) IOSleep(250);
     }
     if (!notifier) {sheng_sleep_stats[0] = -4; IOLog("sheng sleep: no sleep/wake interest\n"); return;}
-#endif
     sheng_sleep_stats[0] = 2;
     IOLog("sheng sleep: wake sources lid (intid %u) and power (intid %u)%s\n", SHENG_SLEEP_LID_INTID, SHENG_SLEEP_POWER_INTID,
           sheng_buttons_sleep_check ? "" : ", power key check missing");

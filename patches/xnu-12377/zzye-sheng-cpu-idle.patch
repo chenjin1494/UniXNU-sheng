@@ -2,7 +2,7 @@ diff --git a/osfmk/kern/processor.c b/osfmk/kern/processor.c
 index 3e35085f..30cf9666 100644
 --- a/osfmk/kern/processor.c
 +++ b/osfmk/kern/processor.c
-@@ -2032,3 +2032,21 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
+@@ -2032,3 +2032,39 @@ sched_perfcontrol_inherit_recommendation_from_tg(__unused perfcontrol_class_t pe
  }
  
  #endif /* defined(__arm64__) */
@@ -24,3 +24,22 @@ index 3e35085f..30cf9666 100644
 +	recount_processor_usage(&p->pr_recount, &usage, &idle);
 +	return idle;
 +}
++
++/*
++ * Board CPU governor helper: a CPU's active (user + system) time so far in mach absolute time units,
++ * matching processor_cpu_load_info() (recount_processor_usage). 0 for a CPU number without a processor.
++ */
++uint64_t sheng_cpu_active_mach(int cpu);
++uint64_t
++sheng_cpu_active_mach(int cpu)
++{
++	processor_t p = cpu_to_processor(cpu);
++	if (p == PROCESSOR_NULL) {
++		return 0;
++	}
++	struct recount_usage usage = {};
++	uint64_t idle = 0;
++	recount_processor_usage(&p->pr_recount, &usage, &idle);
++	return recount_usage_time_mach(&usage);
++}
+

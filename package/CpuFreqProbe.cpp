@@ -97,6 +97,9 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __at
 void armcpu_psci_set_parked_mask(uint32_t mask) __attribute__((weak_import));
 int armcpu_spi_park_to_boot(int park) __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
+#ifdef KERNEL
+uint64_t sheng_cpu_active_mach(int cpu) __attribute__((weak_import));
+#endif
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
@@ -904,9 +907,21 @@ void quiesceForSleep() {
     }
 }
 
+static inline bool sampleCpuActiveMach(int cpu, uint64_t *out) {
+#ifdef KERNEL
+    if (&sheng_cpu_active_mach) { *out = sheng_cpu_active_mach(cpu); return true; }
+#else
+    (void)cpu; (void)out;
+#endif
+    return false;
+}
+
 void governorThread(void *, wait_result_t) {
-    uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
-    for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+    uint64_t lastIdle[kCpus] = {}, lastActive[kCpus] = {}, lastT = mach_absolute_time();
+    for (unsigned c = 0; c < kCpus; ++c) {
+        lastIdle[c] = sheng_cpu_idle_mach((int)c);
+        (void)sampleCpuActiveMach((int)c, &lastActive[c]);
+    }
     unsigned cur[3] = {};
     uint64_t downNs[3] = {}, quietNs[3] = {};
     bool ready[3] = {};
@@ -1016,7 +1031,10 @@ void governorThread(void *, wait_result_t) {
             haveSubmit = false;
             submits = gpuSubmitCount();
             lastT = mach_absolute_time();
-            for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+            for (unsigned c = 0; c < kCpus; ++c) {
+                lastIdle[c] = sheng_cpu_idle_mach((int)c);
+                (void)sampleCpuActiveMach((int)c, &lastActive[c]);
+            }
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
         const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
@@ -1065,7 +1083,14 @@ void governorThread(void *, wait_result_t) {
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
             lastIdle[c] = idle;
-            const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
+            uint64_t busyTicks = di >= dt ? 0 : dt - di;
+            uint64_t act = 0;
+            if (sampleCpuActiveMach((int)c, &act)) {
+                const uint64_t da = act >= lastActive[c] ? (act - lastActive[c]) : 0;
+                lastActive[c] = act;
+                if (da < busyTicks) busyTicks = da;
+            }
+            const uint64_t b = busyTicks * 1000 / dt;
             const int d = kCpuDomain[c];
             cpuBusy[c] = (uint32_t)b;
             sumBusyPm += (uint32_t)b;
@@ -1648,7 +1673,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgIdleL3Save[] CF_RO_CONST = "cpufreq-idle-l3-save";
     PE_parse_boot_argn(kArgIdleL3Save, &idleL3Save, sizeof(idleL3Save));
     gIdleL3Save = (idleL3Save != 0);
-    unsigned brightSave = 1;
+    unsigned brightSave = 0;
     static const char kArgBrightSave[] CF_RO_CONST = "cpufreq-bright-save";
     PE_parse_boot_argn(kArgBrightSave, &brightSave, sizeof(brightSave));
     __atomic_store_n(&sheng_bright_save, brightSave != 0 ? 1u : 0u, __ATOMIC_RELEASE);

@@ -19,9 +19,7 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 extern "C" {
 #include "GeniSpi.h"
 #include "NvtProtocol.h"
@@ -32,6 +30,7 @@ extern "C" {
 #include "TouchDoze.h"
 #include "TouchTrace.h"
 #include "TouchDiagExport.h"
+#include "KvmCore.h"
 #include "SmmuBypass.h"
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
@@ -368,11 +367,9 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {gTou
 volatile bool gScriptedDown;
 // True when touch input should rest: keyboard cover closed (macOS) or display panel powered off/blanked (GopFramebuffer).
 static inline bool touchResting() {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (&native_keyboard_lid_closed &&
         touch_lid_closed_word(__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE)))
         return true;
-#endif
     if (&native_legacy_panel_off &&
         touch_panel_off_word(__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE)))
         return true;
@@ -380,10 +377,27 @@ static inline bool touchResting() {
 }
 // While the lid is closed or the panel is powered off, all contacts lift once and later frames are dropped.
 touch_lid_gate gTouchLidGate = TOUCH_LID_GATE_INIT;
+static IOLock *gPublishLock;
+static IOLock *ensureLock(IOLock **slot) {
+    IOLock *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    IOLock *made = IOLockAlloc();
+    if (!made) return nullptr;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(made);
+        return expected;
+    }
+    return made;
+}
 void publish(unsigned count, const nvt_contact *c) {
+    IOLock *lk = ensureLock(&gPublishLock);
+    if (lk) IOLockLock(lk);
     const bool resting = touchResting();
     switch (touch_lid_gate_step(&gTouchLidGate, resting)) {
-    case TouchLidDrop: return;
+    case TouchLidDrop:
+        if (lk) IOLockUnlock(lk);
+        return;
     case TouchLidRelease: count = 0; break;
     case TouchLidPass: break;
     }
@@ -403,7 +417,25 @@ void publish(unsigned count, const nvt_contact *c) {
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
-    if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+    void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE);
+    void *ctx = gTouchSinkContext;
+    if (lk) IOLockUnlock(lk);
+    if (sink) sink(ctx);
+}
+
+static uint64_t gLastUserActivityMs;
+static void touchTickleUserActivity() {
+    if (touchResting()) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ull;
+    const uint64_t lastMs = __atomic_load_n(&gLastUserActivityMs, __ATOMIC_RELAXED);
+    if (lastMs && nowMs >= lastMs && nowMs - lastMs < 3000ull) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        __atomic_store_n(&gLastUserActivityMs, nowMs ? nowMs : 1ull, __ATOMIC_RELAXED);
+        root->requestUserActive(root, "sheng touch");
+    }
 }
 
 bool snapshot(Session &s) {
@@ -883,32 +915,29 @@ static void touchThread(void *, wait_result_t) {
         uint64_t dozeAfter = 0;
         const uint64_t dozeStart = mach_absolute_time();
         struct touch_doze_state doze = {dozeStart, dozeStart, false};
-        nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
+        unsigned dozeMs = 3000;
+        PE_parse_boot_argn("touch-doze-ms", &dozeMs, sizeof dozeMs);
+        if (dozeMs > 0 && dozeMs < 500) dozeMs = 500;
+        if (dozeMs > 60000) dozeMs = 60000;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(dozeMs ? dozeMs : 3000u) * 1000000ull, &dozeAfter);
         uint64_t lastDozeAsk = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        const auto touchTickleUserActivity = [&] {
-            static uint64_t lastActivityMs = 0;
-            if (touchResting()) return;
-            if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-            const uint64_t nowMs = ns / 1000000ull;
-            if (lastActivityMs && nowMs >= lastActivityMs && nowMs - lastActivityMs < 3000ull) return;
-            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
-                lastActivityMs = nowMs ? nowMs : 1ull;
-                root->requestUserActive(root, "sheng touch");
-            }
-        };
-        constexpr bool highResponse = true;
+        unsigned highRespArg = 1;
 #else
-        constexpr bool highResponse = false;
+        unsigned highRespArg = 0;
 #endif
+        PE_parse_boot_argn("touch-high-response", &highRespArg, sizeof highRespArg);
+        const bool highResponse = (highRespArg != 0) || (dozeMs == 0);
         if (!armTouchIrq(*s)) {fail(11, -6); break;}
         int appliedCharger = -1;
         int appliedResponse = -1;
         bool fingerModeConfirmed = false;
         unsigned busErrors = 0, badHeaders = 0, auxFrameRun = 0;
         uint64_t lastAuxResetTicks = 0;
+        const auto coreNeedsActiveScan = [&]() -> bool {
+            return !s->core->have_reference || s->core->abnormal_frames > 0 ||
+                s->core->stuck_neg_frames > 0 || s->core->palm_retain > 0;
+        };
         const auto syncModes = [&]() {
             const bool resting = touchResting();
             if (!fingerModeConfirmed) {
@@ -920,7 +949,8 @@ static void touchThread(void *, wait_result_t) {
             const int online = __atomic_load_n(&gTouchCharger, __ATOMIC_ACQUIRE);
             if (!resting && online >= 0 && online != appliedCharger &&
                 !nvt_set_charger_mode(&s->chip, online)) appliedCharger = online;
-            const int active = highResponse && !resting;
+            const bool recentActive = !doze.asked && (mach_absolute_time() - doze.last_contact < dozeAfter);
+            const int active = (!resting && (highResponse || coreNeedsActiveScan() || hadContacts || gScriptedDown || recentActive)) ? 1 : 0;
             if (active == appliedResponse) return 0;
             int rc = nvt_set_custom_cmd(&s->chip, 0x01, active ? 1 : 2);
             if (!rc) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
@@ -985,6 +1015,7 @@ static void touchThread(void *, wait_result_t) {
                     }
                 } else {
                     native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
+                    touch_doze_contact(&doze, mach_absolute_time());
                 }
                 // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.
                 if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
@@ -1119,7 +1150,7 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
                 if (__atomic_load_n(&native_touch_snapshot_request, __ATOMIC_ACQUIRE)) takeDiagSnapshot(*s->core, matrix, type, n);
-                if (n > 0 || gScriptedDown) touch_doze_contact(&doze, mach_absolute_time());
+                if (n > 0 || gScriptedDown || coreNeedsActiveScan()) touch_doze_contact(&doze, mach_absolute_time());
                 if (n > 0 || (n == 0 && !gScriptedDown)) {
                     native_touch_contacts = static_cast<uint32_t>(n);
                     if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
@@ -1128,9 +1159,7 @@ static void touchThread(void *, wait_result_t) {
                         const auto begins = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[1] : 0;
                         const auto edges = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[2] : 0;
                         publish(static_cast<unsigned>(n), out);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                         if (n > 0 && !gScriptedDown) touchTickleUserActivity();
-#endif
                         if (pathTrace.lock) {
                             touch_trace_row frame = {};
                             frame.irq_us = touchUs(irq);
@@ -1162,13 +1191,18 @@ static void touchThread(void *, wait_result_t) {
             }
             if (!highResponse || lidFeed.lifted) {
                 const uint64_t now = mach_absolute_time();
-                const auto action = touch_doze_wake(&doze, now, dozeAfter, gScriptedDown);
+                const bool holdActive = gScriptedDown || (!lidFeed.lifted && (hadContacts || coreNeedsActiveScan()));
+                const auto action = touch_doze_wake(&doze, now, dozeAfter, holdActive);
                 if (action == TouchDozeWake) {
                     native_touch_doze[2] = native_touch_doze[2] + 1;
                 } else if (action == TouchDozeAttempt) {
                     lastDozeAsk = now;
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
-                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
+                    int dozeRc = 0;
+                    if (appliedResponse != 0) dozeRc = nvt_set_custom_cmd(&s->chip, 0x0f, 0);
+                    if (!dozeRc) dozeRc = nvt_set_custom_cmd(&s->chip, 0x01, 0x02);
+                    const bool success = (dozeRc == 0);
+                    if (success) appliedResponse = 0;
                     touch_doze_result(&doze, now, success);
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
@@ -1176,7 +1210,11 @@ static void touchThread(void *, wait_result_t) {
                 if (lidFeed.lifted && now - lastDozeAsk >= dozeAfter) {
                     lastDozeAsk = now;
                     native_touch_doze[0] = native_touch_doze[0] + 1;
-                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
+                    int dozeRc = 0;
+                    if (appliedResponse != 0) dozeRc = nvt_set_custom_cmd(&s->chip, 0x0f, 0);
+                    if (!dozeRc) dozeRc = nvt_set_custom_cmd(&s->chip, 0x01, 0x02);
+                    const bool success = (dozeRc == 0);
+                    if (success) appliedResponse = 0;
                     touch_doze_result(&doze, now, success);
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
@@ -1271,6 +1309,104 @@ static void swipeThread(void *parameter, wait_result_t) {
     IOSleep(4000);
     pressHome();
     stroke(1, 8000, 10160, 22000, 10160, 38);    // back to page 1, which the run's closing screenshot then shows
+}
+
+// Remote KVM touch injection (kern.unixnu_input_touch, root-only).
+// Uses tracking ids 1..8, UI coordinates (0..30480 x 0..20320), holds gScriptedDown while any
+// injected contact is down so idle panel frames do not lift it, and auto-releases after 3 s idle.
+static IOLock *gInjectLock;
+static struct kvm_touch_state gInjectState;
+static volatile uint32_t gInjectWatchdogRunning;
+
+static uint64_t kvmNowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+static unsigned fillInjectContacts(const struct kvm_touch_state *st, nvt_contact *out) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < KVM_TOUCH_SLOTS && n < NVT_SLOTS; ++i) {
+        if (!st->slots[i].active) continue;
+        nvt_contact c = {};
+        c.tracking_id = st->slots[i].id;
+        c.x = (int)st->slots[i].x;
+        c.y = (int)st->slots[i].raw_y;
+        c.peak = 100;
+        c.area = 10;
+        c.weight = 100;
+        out[n++] = c;
+    }
+    return n;
+}
+
+static void injectWatchdogThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "kvm-touch-wd");
+    for (;;) {
+        IOSleep(250);
+        IOLock *lk = ensureLock(&gInjectLock);
+        if (!lk) break;
+        nvt_contact out[NVT_SLOTS] = {};
+        bool stop = false;
+        bool expired = false;
+        IOLockLock(lk);
+        if (kvm_touch_expire(&gInjectState, kvmNowNs())) {
+            expired = true;
+            gScriptedDown = false;
+            stop = true;
+        } else if (!gInjectState.active_count) {
+            stop = true;
+        }
+        if (stop) __atomic_store_n(&gInjectWatchdogRunning, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+        if (expired) publish(0, out);
+        if (stop) break;
+    }
+}
+
+extern "C" int sheng_touch_inject(uint32_t action, uint32_t id, uint32_t uiX, uint32_t uiY) {
+    struct kvm_touch_event ev = {action, id, uiX, uiY};
+    if (kvm_touch_validate(&ev) != 0) return -22;  // EINVAL
+    IOLock *lk = ensureLock(&gInjectLock);
+    if (!lk) return -12;  // ENOMEM
+    nvt_contact out[NVT_SLOTS] = {};
+    unsigned count = 0;
+    bool startWd = false;
+    IOLockLock(lk);
+    if (kvm_touch_apply(&gInjectState, &ev, kvmNowNs()) != 0) {
+        IOLockUnlock(lk);
+        return -22;
+    }
+    count = fillInjectContacts(&gInjectState, out);
+    gScriptedDown = (count > 0);
+    if (count > 0) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&gInjectWatchdogRunning, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            startWd = true;
+        }
+    }
+    IOLockUnlock(lk);
+    publish(count, out);
+    if (count > 0) touchTickleUserActivity();
+    if (startWd) {
+        thread_t t = nullptr;
+        if (kernel_thread_start(injectWatchdogThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+        else __atomic_store_n(&gInjectWatchdogRunning, 0u, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+extern "C" void sheng_touch_inject_status(uint32_t *activeCount, uint32_t *autoReleases) {
+    IOLock *lk = ensureLock(&gInjectLock);
+    if (!lk) {
+        if (activeCount) *activeCount = 0;
+        if (autoReleases) *autoReleases = 0;
+        return;
+    }
+    IOLockLock(lk);
+    if (activeCount) *activeCount = gInjectState.active_count;
+    if (autoReleases) *autoReleases = gInjectState.auto_releases;
+    IOLockUnlock(lk);
 }
 
 extern "C" void native_touch_probe(void) {

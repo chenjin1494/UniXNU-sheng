@@ -98,6 +98,30 @@ int main(void) {
     assert(n == strlen(sample_expected));
     assert(strcmp(out, sample_expected) == 0);
 
+    /* Optional ACM telemetry line appears only when ACM counters are non-zero. */
+    sample.acm_stage = 3;
+    sample.acm_opens = 4;
+    sample.acm_calls = 19;
+    sample.acm_contexts = 2;
+    sample.acm_last_op = 0x33;
+    sample.acm_last_rc = -7;
+    sample.acm_note_verified = 3;
+    sample.acm_clear_verified = 2;
+    n = sheng_aks_diag_text(&sample, out, sizeof(out));
+    assert(strstr(out, "\nacm: stage=3 opens=4 calls=19 contexts=2 last_op=0x33 last_rc=-7 verified=3 cleared=2\n") != NULL);
+    assert(strstr(out, "\nkeybag:") == NULL);
+
+    /* Optional keybag telemetry line appears when kb_enabled or passcode/locked is non-zero. */
+    sample.kb_enabled = 1;
+    sample.kb_has_passcode = 1;
+    sample.kb_locked = 1;
+    sample.kb_sls = 1;
+    sample.kb_failed = 2;
+    sample.kb_blocked = 60;
+    sample.kb_epoch = 5;
+    n = sheng_aks_diag_text(&sample, out, sizeof(out));
+    assert(strstr(out, "\nkeybag: has_passcode=1 locked=1 sls=1 failed=2 blocked=60 epoch=5\n") != NULL);
+
     /* Worst-case full table (all 256 selectors + wrapped 32-entry ring with INT32_MIN) fits in SHENG_AKS_DIAG_TEXT. */
     struct sheng_aks_diag busy;
     memset(&busy, 0, sizeof(busy));

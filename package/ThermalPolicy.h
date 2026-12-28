@@ -181,11 +181,21 @@ static inline int sheng_render_workload_update(
  * Engages ONLY when a sustained non-WindowServer GPU renderer is truly GPU-bound (render_framing != 0,
  * gpu_busy_pm >= 800 to enter, >= 720 to hold across ~40 ms leaky-bucket window) AND P-cores are NOT
  * saturated (entry requires d1 < 750 && d2 < 780; active knee releases immediately if d1 >= 880 || d2 >= 900).
+ * A ~500 ms (63 ticks @ 8 ms poll) active hold + post-release re-entry cooldown prevents ~16 Hz game_knee
+ * flicker and mem_bcm RPMh tier 1<->2 vote churn during transient HKRPG load ripples without delaying
+ * immediate P-core saturation release or weakening thermal protection.
  * Keeps CPU-bound 3D workloads (e.g. Minecraft at 100..450 pm GPU busy), CPU-saturated AAA crowd scenes
  * (d1 >= 880 || d2 >= 900), and desktop/UI bursts (!has_gpu_render) uncapped. */
+enum {
+    SHENG_GAME_KNEE_HOLD_TICKS = 63u,     /* ~504 ms @ 8 ms framing poll */
+    SHENG_GAME_KNEE_COOLDOWN_TICKS = 63u  /* ~504 ms @ 8 ms framing poll */
+};
+
 struct sheng_game_knee_state {
     uint8_t duty;
     uint8_t active;
+    uint8_t hold_ticks;
+    uint8_t cooldown_ticks;
 };
 
 static inline int sheng_game_knee_update(
@@ -200,18 +210,30 @@ static inline int sheng_game_knee_update(
         if (st) {
             st->duty = 0u;
             st->active = 0u;
+            st->hold_ticks = 0u;
+            st->cooldown_ticks = 0u;
         }
         return 0;
     }
     if (!render_framing) {
+        st->hold_ticks = 0u;
+        st->cooldown_ticks = 0u;
         st->duty = st->duty > 2u ? (uint8_t)(st->duty - 2u) : 0u;
         if (st->duty <= 3u) st->active = 0u;
         return st->active ? 1 : 0;
     }
-    /* Release/bypass immediately whenever P-cores saturate so CPU-bound AAA scenes never starve. */
+    /* Release/bypass immediately whenever P-cores saturate so CPU-bound AAA scenes never starve,
+     * and enforce ~500 ms re-entry cooldown to prevent 16 Hz game_knee / mem_bcm vote oscillation. */
     if (d1_busy_pm >= 880u || d2_busy_pm >= 900u) {
         st->duty = 0u;
         st->active = 0u;
+        st->hold_ticks = 0u;
+        st->cooldown_ticks = SHENG_GAME_KNEE_COOLDOWN_TICKS;
+        return 0;
+    }
+    if (!st->active && st->cooldown_ticks > 0u) {
+        --st->cooldown_ticks;
+        st->duty = 0u;
         return 0;
     }
     const int want_on = st->active
@@ -219,13 +241,20 @@ static inline int sheng_game_knee_update(
         : (gpu_busy_pm >= 800u && d1_busy_pm < 750u && d2_busy_pm < 780u);
     if (want_on) {
         st->duty = (uint8_t)(st->duty + 2u > 16u ? 16u : st->duty + 2u);
+        if (st->active) st->hold_ticks = SHENG_GAME_KNEE_HOLD_TICKS;
+    } else if (st->active && st->hold_ticks > 0u) {
+        /* Hold active knee steady across transient <500 ms GPU busy dips (no mem_bcm churn). */
+        --st->hold_ticks;
     } else if (st->duty > 0u) {
         --st->duty;
     }
     if (!st->active && st->duty >= 10u) {
         st->active = 1u;
+        st->hold_ticks = SHENG_GAME_KNEE_HOLD_TICKS;
     } else if (st->active && st->duty <= 3u) {
         st->active = 0u;
+        st->hold_ticks = 0u;
+        st->cooldown_ticks = SHENG_GAME_KNEE_COOLDOWN_TICKS;
     }
     return st->active ? 1 : 0;
 }

@@ -22,7 +22,9 @@ decoder = 'int copy_in(' + section('int copy_in(', 'unsigned gResultsShown;')
 join = 'int associate(apple80211req &rq) {' + section('case kAssociate: {', 'case kDisassociate:')
 events = section('// events\n', 'using channel')
 link_type = 'struct link_event {' + section('struct link_event {', 'static_assert(sizeof(scan_result)')
+rssi_bounds_type = 'struct rssi_bounds {' + section('struct rssi_bounds {', 'ifnet_t gIf;')
 notifications = 'void post_event(' + section('void post_event(', '// ---- what the module tells us ----')
+fresh_bss = 'int fresh_bss_count() {' + section('int fresh_bss_count() {', 'void on_connect_done(')
 callbacks = 'void on_connect_done(' + section('void on_connect_done(', '// What the address configuration exchanges')
 power = 'int power(apple80211req &rq) {' + section('case kPower: {', 'case kScanReq:')
 power_get = 'int power_get(apple80211req &rq) { nw_wifi_status st; visible_status(st); uint32_t w[6]{}; w[0]' + section('case kPower: w[0]', 'case kState:') + '}\n'
@@ -33,6 +35,7 @@ ps_set = 'int powersave_set(apple80211req &rq) {' + section('case kPowerSave: {'
 ps_get = 'int powersave_get(apple80211req &rq) { return answer_value(' + section('case kPowerSave: return answer_value(', 'case kCardCaps:') + '}\n'
 vif_set = 'int virtual_if_state_set(apple80211req &rq) {' + section('case kVirtualIfState: {', 'case kProtocolCleanupComplete:') + '\n'
 cleanup_set = 'int protocol_cleanup_set(apple80211req &rq) {' + section('case kProtocolCleanupComplete: {', 'default: return EOPNOTSUPP;') + '\n'
+rssi_bounds_get = 'int rssi_bounds_get(apple80211req &rq) {' + section('case kRssiBounds: {', 'case kChannelsInfo:') + '\n'
 channels_info_get = 'int channels_info_get(apple80211req &rq) {' + section('case kChannelsInfo: {', 'case kDeviceTypeInDhcpAllow:') + '\n'
 dhcp_allow_get = 'int dhcp_allow_get(apple80211req &rq) {' + section('case kDeviceTypeInDhcpAllow: {', 'case kConnectionId:') + '\n'
 conn_id_get = 'int connection_id_get(apple80211req &rq) { nw_wifi_status st; visible_status(st);' + section('case kConnectionId: {', 'default: return EOPNOTSUPP;\n  }\n}') + '\n'
@@ -54,6 +57,7 @@ static volatile uint32_t gPowerSaveMode;
 static uint64_t gLastPsScanMs;
 static uint64_t mock_now_ms = 100000;
 static int mock_bss_count, pool_trims;
+static uint32_t mock_bss_age_ms;
 static void nw_wifi_buffer_pool_trim_mock() { ++pool_trims; }
 #define nw_wifi_buffer_pool_trim nw_wifi_buffer_pool_trim_mock
 using test_user_addr_t = uintptr_t;
@@ -64,7 +68,7 @@ static sheng_wifi_air gAir;
 static uint64_t gLinkUpMs;
 static uint64_t continuous_ms() { return mock_now_ms; }
 static constexpr uint32_t kScanReq = 10, kScanTypeCached = 3;
-static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending;
+static bool gPower = true, gLinkSuppressed, gAssocModern, gJoinPending, gCacheCleared;
 static uint32_t gConnectionId, gLastCleanedConnectionId;
 static uint32_t gVirtualIfState[5];
 static int gAssocResult, calls, connect_error;
@@ -82,14 +86,21 @@ static void sheng_wifi_wake() {}
 static unsigned gScanning, gScanCursor, gResultsShown, scan_calls;
 static int scan_error;
 static void *gCachedScan;
+static int cached_scan_delayed, cached_scan_canceled;
 static constexpr int kMillisecondScale = 1;
 static void cached_scan_done(void *, void *) {}
 static void *thread_call_allocate(void (*)(void *, void *), void *) { return reinterpret_cast<void *>(1); }
 static void clock_interval_to_deadline(unsigned, int, uint64_t *value) { *value = 1; }
-static void thread_call_enter_delayed(void *, uint64_t) {}
+static void thread_call_enter_delayed(void *, uint64_t) { ++cached_scan_delayed; }
+static int thread_call_cancel(void *) { ++cached_scan_canceled; return 1; }
 static int nw_wifi_bss_count_mock() { return mock_bss_count; }
+static int nw_wifi_bss_get_mock(int i, nw_bss_info *out) {
+    if (i < 0 || i >= mock_bss_count || !out) return -ENOENT;
+    memset(out, 0, sizeof *out); out->age_ms = mock_bss_age_ms; return 0;
+}
 static int nw_wifi_scan_mock(const uint8_t *, size_t length) { assert(length <= 32); scan_calls++; return scan_error; }
 #define nw_wifi_bss_count nw_wifi_bss_count_mock
+#define nw_wifi_bss_get nw_wifi_bss_get_mock
 static int nw_wifi_scan_frequencies_mock(const uint8_t *ssid, size_t length, const uint32_t *, size_t) {
     return nw_wifi_scan_mock(ssid, length);
 }
@@ -347,6 +358,34 @@ int main() {
     uint32_t ch_ver = 0; uint16_t ch_cnt = 0xffff;
     memcpy(&ch_ver, chbuf, 4); memcpy(&ch_cnt, chbuf + 0xc, 2);
     assert(ch_ver == 1 && ch_cnt == 0);
+    // kRssiBounds (106 / 0x6a) GET: 16-byte {version, min, max, threshold} required by wifid auto-join.
+    {
+        uint8_t rb_wire[24];
+        memset(rb_wire, 0xaa, sizeof rb_wire);
+        apple80211req rbq = {16, reinterpret_cast<user_addr_t>(rb_wire)};
+        assert(rssi_bounds_get(rbq) == 0);
+        rssi_bounds rb{};
+        memcpy(&rb, rb_wire, sizeof rb);
+        assert(rb.version == 1u && rb.min == -100 && rb.max == -10 && rb.threshold == -80);
+        assert(rb.min < rb.threshold && rb.threshold < rb.max && rb.max < 0);
+        for (size_t i = 16; i < sizeof rb_wire; ++i) assert(rb_wire[i] == 0xaa);
+        // Oversized buffer still writes only 16 bytes cleanly.
+        memset(rb_wire, 0x55, sizeof rb_wire);
+        rbq = {sizeof rb_wire, reinterpret_cast<user_addr_t>(rb_wire)};
+        assert(rssi_bounds_get(rbq) == 0);
+        memcpy(&rb, rb_wire, sizeof rb);
+        assert(rb.version == 1u && rb.min == -100 && rb.max == -10 && rb.threshold == -80);
+        for (size_t i = 16; i < sizeof rb_wire; ++i) assert(rb_wire[i] == 0x55);
+        // Truncated lengths (< 16) and null req_data must fail with EINVAL without touching caller buffer.
+        for (uint32_t bad_len : {0u, 12u, 15u}) {
+            memset(rb_wire, 0xcc, sizeof rb_wire);
+            apple80211req bad = {bad_len, reinterpret_cast<user_addr_t>(rb_wire)};
+            assert(rssi_bounds_get(bad) == EINVAL);
+            for (uint8_t b : rb_wire) assert(b == 0xcc);
+        }
+        apple80211req null_rq = {16, 0};
+        assert(rssi_bounds_get(null_rq) == EINVAL);
+    }
     // kPowerSave SET/GET, SHENG_PM_LOW_POWER policy integration, DMA trim on entry, and PS joined-scan throttle (never drops link/power).
     {
         gPowerSaveMode = 0; sheng_power_mode = SHENG_PM_AUTO; pool_trims = 0;
@@ -370,8 +409,8 @@ int main() {
         ps4 = 0; assert(powersave_set(pss4) == 0 && powersave_get(psq) == 0 && psq.req_val == 0);
         assert(power_calls == pcalls0 && disconnects == disc0);
         // Joined background scan is served from cache for 60 s under PS (1/2) or LPM, but NOT throttled to 60 s under MAX_THROUGHPUT (7).
-        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP; gScanning = 0;
-        mock_bss_count = 3; mock_now_ms = 200000; gLinkUpMs = 100000; gLastPsScanMs = 175000;
+        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_UP; gScanning = 0; gCacheCleared = false;
+        mock_bss_count = 3; mock_bss_age_ms = 1000; mock_now_ms = 200000; gLinkUpMs = 100000; gLastPsScanMs = 175000;
         sheng_power_mode = SHENG_PM_LOW_POWER;
         const unsigned sc0 = scan_calls;
         assert(scan(sr) == 0 && scan_calls == sc0);   // 25 s < 60 s -> throttled to cache
@@ -384,12 +423,25 @@ int main() {
         mock_now_ms = 265000; gScanning = 0;
         memset(&gAir, 0, sizeof gAir);
         assert(scan(sr) == 0 && scan_calls == sc0 + 2); // 65 s >= 60 s -> on-air scan allowed
-        mock_bss_count = 0; sheng_power_mode = SHENG_PM_AUTO;
+        mock_bss_count = 0; mock_bss_age_ms = 0; sheng_power_mode = SHENG_PM_AUTO;
+        // Cached scan type (3): fresh entries rewind cursor and schedule kEvScanDone; stale entries or post-power-off trigger a real scan.
+        gPower = true; gLinkSuppressed = false; physical.state = NW_STA_IDLE; gScanning = 0; gCacheCleared = false;
+        gCachedScan = reinterpret_cast<void *>(1); cached_scan_delayed = 0; cached_scan_canceled = 0;
+        uint8_t cached_wire[128]{}; uint32_t st3 = 3; memcpy(cached_wire + 0x34, &st3, 4);
+        apple80211req scr = {sizeof cached_wire, reinterpret_cast<user_addr_t>(cached_wire)};
+        mock_bss_count = 5; mock_bss_age_ms = 1000;
+        const unsigned sc1 = scan_calls;
+        assert(scan(scr) == 0 && scan_calls == sc1 && cached_scan_delayed == 1);
+        mock_bss_age_ms = 175000;
+        assert(scan(scr) == 0 && scan_calls == sc1 + 1 && gScanning == 1 && cached_scan_canceled == 1);
+        gScanning = 0; mock_bss_age_ms = 1000; gCacheCleared = true;
+        assert(scan(scr) == 0 && scan_calls == sc1 + 2 && gScanning == 1);
+        gScanning = 0; gCacheCleared = false; mock_bss_count = 0; mock_bss_age_ms = 0;
     }
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + decoder + ps_helper + notifications + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + rssi_bounds_type + decoder + ps_helper + notifications + fresh_bss + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + rssi_bounds_get + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),
