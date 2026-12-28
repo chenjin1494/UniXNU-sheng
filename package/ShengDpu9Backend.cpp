@@ -210,12 +210,6 @@ constexpr uint32_t encodeMainlineFetchConfig(uint32_t hbb) {
 }
 
 extern "C" void syncUbwcDiag(void);
-constexpr uint32_t kSsppRec1SrcSize   = 0x0160u;
-constexpr uint32_t kSsppRec1OutSize   = 0x0164u;
-constexpr uint32_t kSsppRec1SrcXy     = 0x0168u;
-constexpr uint32_t kSsppRec1OutXy     = 0x016cu;
-constexpr uint32_t kSsppMultirectOp   = 0x0158u;
-constexpr uint32_t kSsppMultirectOpV9 = 0x0170u; // mainline dpu_hw_sspp.c SSPP_MULTIRECT_OPMODE
 // Pack 0xAARRGGBB into LM_BORDER_COLOR_0/1 (GBR+A, 12-bit per channel, sde_hw_lm.c).
 inline void packBorderColor(uint32_t argb, uint32_t &c0, uint32_t &c1) {
     if ((argb & 0x00ffffffu) == 0u) { c0 = 0u; c1 = 0u; return; }
@@ -323,7 +317,6 @@ constexpr uint32_t kCtlIntfMaster       = 0x0134u;
 constexpr uint32_t kCtlFlushLm2         = 1u << 8;
 constexpr uint32_t kCtlFlushLm3         = 1u << 9;
 constexpr uint32_t kCtlFlushWb          = 1u << 16; // WB_IDX = 16 (dpu_hw_ctl.c)
-constexpr uint32_t kCtlFlushCtl         = 1u << 17; // CTL_FLUSH_MASK_CTL = BIT(17)
 constexpr uint32_t kCtlFlushMerge3d     = 1u << 23; // MERGE_3D_IDX = 23
 constexpr uint32_t kCtlFlushDma2        = 1u << 24; // Sm8550Dpu9Planes ctlFlushBit(pipe 6)
 constexpr uint32_t kCtlFlushDma3        = 1u << 25; // Sm8550Dpu9Planes ctlFlushBit(pipe 7)
@@ -941,8 +934,7 @@ static void wbProgramDmaUbwc(Dpu9State &st, uint32_t dmaBase, uint32_t sx, uint3
     st.io.wrMdp(st.io.cookie, dmaBase + 0x078u, creq1);
     st.io.wrMdp(st.io.cookie, dmaBase + 0x0b4u, 0u);
     st.io.wrMdp(st.io.cookie, dmaBase + 0x134u, cdpCntl);
-    st.io.wrMdp(st.io.cookie, dmaBase + kSsppMultirectOp,   0u);
-    st.io.wrMdp(st.io.cookie, dmaBase + kSsppMultirectOpV9, 0u);
+    st.io.wrMdp(st.io.cookie, dmaBase + kSsppMultirectOp, 0u);
     st.io.wrMdp(st.io.cookie, dmaBase + 0x330u, clkCtrl);
 }
 
@@ -955,7 +947,6 @@ static void wbResetDmaPipe(Dpu9State &st, uint32_t dmaBase) {
     st.io.wrMdp(st.io.cookie, dmaBase + sm8550_dpu9::kSsppFetchConfig, kDpuFetchCfgReset);
     st.io.wrMdp(st.io.cookie, dmaBase + sm8550_dpu9::kSsppSrcOpMode, 0u);
     st.io.wrMdp(st.io.cookie, dmaBase + kSsppMultirectOp, 0u);
-    st.io.wrMdp(st.io.cookie, dmaBase + kSsppMultirectOpV9, 0u);
     st.io.wrMdp(st.io.cookie, dmaBase + sm8550_dpu9::kSsppUbwcErrorStatus, kUbwcErrClearBit);
 }
 
@@ -3049,71 +3040,10 @@ void ubwcUnlock() {
     if (!gUbwcLock) return;
     IOLockUnlock(gUbwcLock);
 }
-#else
+#ifdef SHENG_DPU9_HOST_TEST
 void (*gUbwcHostRetainHook)(void *comp) = nullptr;
 void (*gUbwcHostReleaseHook)(void *comp) = nullptr;
-void ubwcLock() {}
-void ubwcUnlock() {}
-using HostCompPaFn = uint64_t (*)(void *);
-using HostCompRefFn = void (*)(void *);
-using HostCompPrepareFn = bool (*)(void *);
-static HostCompPaFn gHostCompPaFn = nullptr;
-static HostCompRefFn gHostCompRetainFn = nullptr;
-static HostCompRefFn gHostCompReleaseFn = nullptr;
-static HostCompPrepareFn gHostCompPrepareFn = nullptr;
 #endif
-
-void ubwcRetainComp(void *comp) {
-    if (!comp) return;
-#ifndef SHENG_DPU9_HOST_TEST
-    static_cast<IOMemoryDescriptor *>(comp)->retain();
-#else
-    if (gHostCompRetainFn) gHostCompRetainFn(comp);
-#endif
-}
-
-void ubwcReleaseComp(void *comp) {
-    if (!comp) return;
-#ifndef SHENG_DPU9_HOST_TEST
-    static_cast<IOMemoryDescriptor *>(comp)->release();
-#else
-    if (gHostCompReleaseFn) gHostCompReleaseFn(comp);
-#endif
-}
-
-bool ubwcRetainAndQueryCompPa(void *comp, uint64_t *outPa) {
-    if (!comp || !outPa) return false;
-    ubwcRetainComp(comp);
-#ifndef SHENG_DPU9_HOST_TEST
-    IOByteCount seg0Len = 0;
-    const uint64_t pa = static_cast<IOMemoryDescriptor *>(comp)->getPhysicalSegment(0, &seg0Len, kIOMemoryMapperNone);
-    if (seg0Len == 0 || pa == 0u) {
-        ubwcReleaseComp(comp);
-        return false;
-    }
-    *outPa = pa;
-    return true;
-#else
-    const uint64_t pa = gHostCompPaFn
-        ? gHostCompPaFn(comp)
-        : static_cast<uint64_t>(reinterpret_cast<uintptr_t>(comp));
-    if (pa == 0u) {
-        ubwcReleaseComp(comp);
-        return false;
-    }
-    *outPa = pa;
-    return true;
-#endif
-}
-
-bool ubwcPrepareComp(void *comp) {
-    if (!comp) return true;
-#ifndef SHENG_DPU9_HOST_TEST
-    return static_cast<IOMemoryDescriptor *>(comp)->prepare() == kIOReturnSuccess;
-#else
-    return !gHostCompPrepareFn || gHostCompPrepareFn(comp);
-#endif
-}
 
 bool ubwcStoreEntry(uint64_t physical, void *compDesc, uint32_t totalBytes,
                     uint32_t pixelOffset, uint32_t pixelPitch, uint32_t flagPitch) {

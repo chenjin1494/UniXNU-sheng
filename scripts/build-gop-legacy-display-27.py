@@ -424,7 +424,8 @@ extern "C" int boot_progress_pulse_anchor(uintptr_t,uint64_t,unsigned,unsigned,u
 extern "C" IOReturn qcom_dsi_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn sheng_backlight_set_level(int32_t) {return kIOReturnUnsupported;}
 extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupported;}
-''' + '\n'.join(
+''' + ('// Fixture omits planar IOSurface getters; strong zero/null fallbacks keep static arm64e links free of chained-fixup imports.\n'
+       if not HAS_PLANAR_IOSURFACE else '') + '\n'.join(
     decl for sym, decl in (
         ('_native_legacy_surface_plane_offset', 'extern "C" uint64_t native_legacy_surface_plane_offset(OSObject *,uint32_t) {return 0;}'),
         ('_native_legacy_surface_plane_stride', 'extern "C" uint64_t native_legacy_surface_plane_stride(OSObject *,uint32_t) {return 0;}'),

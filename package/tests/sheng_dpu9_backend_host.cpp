@@ -317,7 +317,8 @@ static void testMappingFailure() {
     auto *prior = regions.mdss.map.get();
     TestRegion::failAt = TestRegion::calls + 2;
     assert(!regions.mapAll() && TestRegion::live == 1 && regions.mdss.map.get() == prior);
-    assert(regions.mapAll() && TestRegion::live == 4 && regions.mdss.map.get() == prior);
+    assert(regions.mapAll() && TestRegion::live == 5 && regions.mdss.map.get() == prior &&
+           regions.vbif.va == kVbifPhysBase);
     regions.unmapAll();
     assert(TestRegion::live == 0);
 }
