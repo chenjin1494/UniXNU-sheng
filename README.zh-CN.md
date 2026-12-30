@@ -20,14 +20,14 @@
 | 触控 | ✅ 可用 | Novatek SPI 触控，防误触，唤醒及负向基线自愈恢复，root-only KVM 注入（已实机验证） |
 | 键盘与输入 | ✅ 可用 | 磁吸 Pogo 键盘套，触控板，背光，霍尔合盖，外接 USB/蓝牙键鼠 |
 | USB-C 与 OTG | ✅ 可用 | DWC3 Device + xHCI Host/OTG (硬盘/扩展坞)，UCSI，PS5169 |
-| Wi-Fi 与网络 | ✅ 可用 | WCN7850 2.4/5 GHz，AWDL，USB 有线网卡，缓存过期重扫修复（24C101 实机已验证） |
+| Wi-Fi 与网络 | ✅ 可用 | WCN7850 2.4/5 GHz，AWDL，USB 有线网卡，缓存过期重扫与 `APPLE80211_IOC_FILTER_MONITOR_EVENTS (564)` 修复 `wifid` DynamicStore/60 s 闪断（`FIX-47`，`boot-12gb-authdiag15.img`） |
 | AirDrop | ✅ 可用 | 仅所有人 |
 | 蓝牙 | ✅ 可用 | WCN7850 HCI，音频与 HID |
 | 音频与麦克风 | ✅ 可用 | 8 扬声器 Dolby/CS35L43 HAL，4 麦 SoundWire |
 | 电池与充电 | ✅ 可用 | 双电量计，PD/MiPPS，官方温控与旁路，Pogo 协同 |
 | 休眠与唤醒 | ✅ 可用 | 息屏待机，合盖/电源键休眠唤醒，核级 PSCI 休眠 |
 | 光线传感器 | ✅ 可用 | QMI/SNS ALS 自动亮度 |
-| Touch ID | ✅ 可用 | 原生 Touch ID（FPC1020 + `NativeTouchID` / `sheng-biometricd`，支持 macOS 27 与 iPadOS 27，自动提取 TA；iPadOS 27 XPC 与软件 `AppleCredentialManager` 设密已于 `24C101` 实机验证，物理指纹录入/解锁测试中） |
+| Touch ID | ✅ 可用 | 原生 Touch ID（FPC1020 + `NativeTouchID` / `sheng-biometricd`，支持 macOS 27 与 iPadOS 27，自动提取 TA；iPadOS 27 XPC 与软件 `AppleCredentialManager` 设密已于 `24C101` 实机验证，iPadOS 指纹录入 `checkCatacombForUser err:0x13` 已归档为 `ISS-21`） |
 | 按键与指示灯 | ✅ 可用 | 电源/音量键（单所有者 sink、受限 IRQ SPMI 清锁存、读失败保状态，`FIX-34` 待实机验证），状态 LED |
 | 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |

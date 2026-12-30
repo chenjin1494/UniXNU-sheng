@@ -34,7 +34,8 @@ ps_helper = 'uint32_t effective_power_save()' + section('uint32_t effective_powe
 ps_set = 'int powersave_set(apple80211req &rq) {' + section('case kPowerSave: {', 'case kScanCacheClear:') + '\n'
 ps_get = 'int powersave_get(apple80211req &rq) { return answer_value(' + section('case kPowerSave: return answer_value(', 'case kCardCaps:') + '}\n'
 vif_set = 'int virtual_if_state_set(apple80211req &rq) {' + section('case kVirtualIfState: {', 'case kProtocolCleanupComplete:') + '\n'
-cleanup_set = 'int protocol_cleanup_set(apple80211req &rq) {' + section('case kProtocolCleanupComplete: {', 'default: return EOPNOTSUPP;') + '\n'
+cleanup_set = 'int protocol_cleanup_set(apple80211req &rq) {' + section('case kProtocolCleanupComplete: {', 'case kFilterMonitorEvents:') + '\n'
+filter_events_set = 'int filter_monitor_events_set(apple80211req &rq) {' + section('case kFilterMonitorEvents: {', 'default: return EOPNOTSUPP;') + '\n'
 rssi_bounds_get = 'int rssi_bounds_get(apple80211req &rq) {' + section('case kRssiBounds: {', 'case kChannelsInfo:') + '\n'
 channels_info_get = 'int channels_info_get(apple80211req &rq) {' + section('case kChannelsInfo: {', 'case kDeviceTypeInDhcpAllow:') + '\n'
 dhcp_allow_get = 'int dhcp_allow_get(apple80211req &rq) {' + section('case kDeviceTypeInDhcpAllow: {', 'case kConnectionId:') + '\n'
@@ -337,6 +338,23 @@ int main() {
     assert(connection_id_get(crq) == 0 && cid == 1);
     apple80211req pcrq = {sizeof cid, reinterpret_cast<user_addr_t>(&cid)};
     assert(protocol_cleanup_set(pcrq) == 0 && gLastCleanedConnectionId == 1);
+    // kFilterMonitorEvents (564) SET on en0: 33-byte event filter bitmap from wifid WiFiDeviceScheduleWithQueue.
+    {
+        uint8_t fmask[33] = {};
+        fmask[0] = 1; fmask[32] = 0xff;
+        apple80211req frq = {sizeof fmask, reinterpret_cast<user_addr_t>(fmask)};
+        assert(filter_monitor_events_set(frq) == 0);
+        frq.req_len = 0; frq.req_data = 0;
+        assert(filter_monitor_events_set(frq) == 0);
+        frq.req_len = 65; frq.req_data = reinterpret_cast<user_addr_t>(fmask);
+        assert(filter_monitor_events_set(frq) == EINVAL);
+        frq.req_len = 33; frq.req_data = 0;
+        assert(filter_monitor_events_set(frq) == EINVAL);
+        frq.req_len = 33; frq.req_data = reinterpret_cast<user_addr_t>(fmask);
+        copy_fault = true;
+        assert(filter_monitor_events_set(frq) == EFAULT);
+        copy_fault = false;
+    }
     // kVirtualIfState (503) SET on en0: 20-byte apple80211_virtual_if_state required.
     {
         memset(gVirtualIfState, 0, sizeof gVirtualIfState);
@@ -442,7 +460,7 @@ int main() {
     puts("PASS: wire layouts, credentials, real duplicate/switch joins, pending result, full async success/failure events, unauthorized callback rejection, idempotent power, teardown drain, power save and Apple80211 status IOCTLs");
 }
 '''
-unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + rssi_bounds_type + decoder + ps_helper + notifications + fresh_bss + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + rssi_bounds_get + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
+unit = prefix + '#include <initializer_list>\n' + events + types + link_type + assertions + rssi_bounds_type + decoder + ps_helper + notifications + fresh_bss + callbacks + power + power_get + scan + auth + ps_set + ps_get + vif_set + cleanup_set + filter_events_set + rssi_bounds_get + channels_info_get + dhcp_allow_get + conn_id_get + join + fixtures
 (out / 'test.cpp').write_text(unit)
 subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
                 '-fsanitize=address,undefined', '-I', str(root / 'drivers/Ath12kWifi/include'), '-I', str(root / 'package'),

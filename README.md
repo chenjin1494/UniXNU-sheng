@@ -20,14 +20,14 @@ Local worktree alignment also targets **iPadOS 27.3.1 (`24C101`)** (16K CPU / 4K
 | Touch | ✅ Working | Novatek SPI touch, palm rejection, wake & stuck-negative recovery, root-only KVM inject (verified live) |
 | Keyboard & Input | ✅ Working | Pogo cover, trackpad, backlight, lid Hall, USB/BT keyboards & mice |
 | USB-C & OTG | ✅ Working | DWC3 Device + xHCI Host/OTG (drives, docks, hubs), UCSI, PS5169 |
-| Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL, USB Ethernet, stale-cache rescan fix (verified live on 24C101) |
+| Wi-Fi & Net | ✅ Working | WCN7850 2.4/5 GHz, AWDL, USB Ethernet, stale-cache rescan & `APPLE80211_IOC_FILTER_MONITOR_EVENTS (564)` `wifid` DynamicStore/60 s drop fix (`FIX-47`, `boot-12gb-authdiag15.img`) |
 | AirDrop | ✅ Working | Everyone only |
 | Bluetooth | ✅ Working | WCN7850 HCI, audio & HID |
 | Audio & Mic | ✅ Working | 8-speaker Dolby/CS35L43 HAL, 4-mic SoundWire |
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd` for macOS 27 & iPadOS 27, auto TA extraction; iPadOS 27 XPC + software `AppleCredentialManager` passcode setup live-verified on `24C101`, physical finger enrollment/unlock test in progress) |
+| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd` for macOS 27 & iPadOS 27, auto TA extraction; iPadOS 27 XPC + software `AppleCredentialManager` passcode setup live-verified on `24C101`; iPadOS finger enrollment `checkCatacombForUser err:0x13` archived as `ISS-21`) |
 | Buttons & LED | ✅ Working | Power/volume keys (single-owner button sink, bounded IRQ SPMI ack, read-fail hold — `FIX-34` pending live check), status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |

@@ -89,6 +89,7 @@ enum {
   kDisassociate = 22, kSupportedChannels = 27, kLocale = 28, kDeauth = 29, kDriverVersion = 43, kHardwareVersion = 44, kCountryCode = 51,
   kRadioInfo = 54, kMcs = 57, kScanReqMultiple = 86, kScanCacheClear = 90, kCurrentNetwork = 103, kRssiBounds = 106, kChannelsInfo = 207, kHwSupportedChannels = 254,
   kAbortScan = 382, kVirtualIfState = 503, kDeviceTypeInDhcpAllow = 552, kProtocolCleanupComplete = 560, kConnectionId = 563,
+  kFilterMonitorEvents = 564,
 };
 // The scan request's type field (offset 0x34): 3 asks for the results already held; the framework reads them at once, without waiting
 // for the scan-done event.
@@ -923,6 +924,19 @@ int apple80211(bool set, apple80211req &rq) {
         id = static_cast<uint32_t>(rq.req_val);
       }
       gLastCleanedConnectionId = id;
+      return 0;
+    }
+    case kFilterMonitorEvents: {
+      // 24C101/26C5035r APPLE80211_IOC_FILTER_MONITOR_EVENTS (564): wifid passes a 33-byte event
+      // filter bitmap during WiFiDeviceScheduleWithQueue(). Returning EOPNOTSUPP (-3903) aborts
+      // WiFiDeviceScheduleWithQueue() before SCDynamicStoreCreate(), leaving dynamicStoreRef NULL
+      // so WiFiDeviceIsInterfaceRoutable() disassociates en0 every 60s (Not Primary Interface 1005).
+      if (rq.req_len > 64u) return EINVAL;
+      if (rq.req_len > 0u) {
+        if (!rq.req_data) return EINVAL;
+        uint8_t mask[64] = {};
+        if (copy_in(rq, mask, rq.req_len)) return EFAULT;
+      }
       return 0;
     }
     default: return EOPNOTSUPP;

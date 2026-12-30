@@ -1914,6 +1914,12 @@ reference = "drivers/Ath12kWifi + package/WifiNet.cpp"
 revision = "73de387"
 command = "python3 UniXNU-sheng/scripts/check-wifi-association.py && sysctl kern.unixnu_wifi_log"
 result = "Synced Ath12kWifi #28 and adapted WifiNet.cpp on_scan_done(int success) + on_scan_cache_updated; host test PASS. On booted locked device (has_passcode=1 locked=1), en0 stayed inactive after wifid issued ioctl 19 (kPower) set 0 at 5372 ms despite AllowEnable=1 in com.apple.wifi.plist (pending user unlock verification)."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/WifiNet.cpp"
+command = "python3 scripts/check-wifi-association.py && fastboot flash boot_b boot-12gb-authdiag15.img"
+result = "FIX-47: implemented APPLE80211_IOC_FILTER_MONITOR_EVENTS (kFilterMonitorEvents = 564) SET in WifiNet.cpp (validates req_len <= 64 and copy_in) plus 5 unit tests in check-wifi-association.py (ASan+UBSan PASS). Root cause on authdiag14 tracev3: IOCTL 564 returned -3903 (EOPNOTSUPP), causing wifid WiFiDeviceScheduleWithQueue() to abort ('exiting, Error: found') before SCDynamicStoreCreate(), leaving dynamicStoreRef NULL so WiFiDeviceIsInterfaceRoutable() flagged IPv4 not routable and disassociated en0 every 60s with reason=Not Primary Interface(1005) (breaking in-flight Apple ID / iforgot requests with NSURLErrorDomain -1009 / AKAuthenticationError -7019). On boot-12gb-authdiag15.img (b0d2dde6afc87c3a4e9c299a622347904bbb1a29c48b132e68662ab1d3d2b2e2, 91992064 B, kernel.macho 4d132e0d..., payload.img 3c17df3b..., fd 2c7fe77a..., dtb e0bb2ed8...), live tracev3 confirmed WiFiDeviceScheduleWithQueue completed cleanly ('entering -> exiting', zero -3903 / zero Error: found); post-unlock >90s stability retest pending user unlock."
 [[area]]
 id = "audio"
 status = "implemented"
