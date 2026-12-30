@@ -27,7 +27,7 @@
 | 电池与充电 | ✅ 可用 | 双电量计，PD/MiPPS，官方温控与旁路，Pogo 协同 |
 | 休眠与唤醒 | ✅ 可用 | 息屏待机，合盖/电源键休眠唤醒，核级 PSCI 休眠 |
 | 光线传感器 | ✅ 可用 | QMI/SNS ALS 自动亮度 |
-| Touch ID | ✅ 可用 | 原生 Touch ID（FPC1020 + `NativeTouchID` / `sheng-biometricd`，支持 macOS 27 与 iPadOS 27，自动提取 TA；iPadOS 27 移植已通过宿主机校验待实机验证） |
+| Touch ID | ✅ 可用 | 原生 Touch ID（FPC1020 + `NativeTouchID` / `sheng-biometricd`，支持 macOS 27 与 iPadOS 27，自动提取 TA；iPadOS 27 XPC 与软件 `AppleCredentialManager` 设密已于 `24C101` 实机验证，物理指纹录入/解锁测试中） |
 | 按键与指示灯 | ✅ 可用 | 电源/音量键（单所有者 sink、受限 IRQ SPMI 清锁存、读失败保状态，`FIX-34` 待实机验证），状态 LED |
 | 摄像头 | ✅ 可用 | Virtual UVC 1.1 (物理 `QcomCamera` 需 `cam=1`) |
 | Apple 服务 | ✅ 可用 | Apple ID / iCloud，App Store，AirPlay，Apple Music |

@@ -27,7 +27,7 @@ Local worktree alignment also targets **iPadOS 27.3.1 (`24C101`)** (16K CPU / 4K
 | Battery & Charge | ✅ Working | Dual-gauge, PD/MiPPS, official thermal & bypass, pogo coordination |
 | Sleep & Wake | ✅ Working | Display standby, lid/power-button sleep & wake, core PSCI wait |
 | Ambient Light | ✅ Working | QMI/SNS ALS auto-brightness |
-| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd` for macOS 27 & iPadOS 27, auto TA extraction; iPadOS 27 port host-verified, pending live check) |
+| Touch ID | ✅ Working | Native Touch ID (FPC1020 + `NativeTouchID` / `sheng-biometricd` for macOS 27 & iPadOS 27, auto TA extraction; iPadOS 27 XPC + software `AppleCredentialManager` passcode setup live-verified on `24C101`, physical finger enrollment/unlock test in progress) |
 | Buttons & LED | ✅ Working | Power/volume keys (single-owner button sink, bounded IRQ SPMI ack, read-fail hold — `FIX-34` pending live check), status LED |
 | Camera | ✅ Working | Virtual UVC 1.1 (`QcomCamera` via `cam=1`) |
 | Apple Services | ✅ Working | Apple ID / iCloud, Mac App Store, AirPlay, Apple Music |

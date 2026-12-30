@@ -277,9 +277,20 @@ extern volatile uint32_t native_aks_user_sel_count[SHENG_AKS_DIAG_SELECTORS] __a
 extern volatile int32_t native_aks_user_sel_rc[SHENG_AKS_DIAG_SELECTORS] __attribute__((weak_import));
 extern volatile uint32_t native_aks_ring_seq __attribute__((weak_import));
 extern struct sheng_aks_ring_entry native_aks_ring[SHENG_AKS_DIAG_RING] __attribute__((weak_import));
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+extern volatile uint32_t native_acm_stage __attribute__((weak_import));
+extern volatile uint32_t native_acm_opens __attribute__((weak_import));
+extern volatile uint32_t native_acm_calls __attribute__((weak_import));
+extern volatile uint32_t native_acm_contexts __attribute__((weak_import));
+extern volatile uint32_t native_acm_last_op __attribute__((weak_import));
+extern volatile int32_t native_acm_last_rc __attribute__((weak_import));
+extern volatile uint32_t native_acm_note_verified __attribute__((weak_import));
+extern volatile uint32_t native_acm_clear_verified __attribute__((weak_import));
+#endif
 extern int native_aks_keybag_enabled(void) __attribute__((weak_import));
 extern void native_aks_query_keybag_state(_Bool *hasPasscodeOut, _Bool *lockedOut,
                                           uint32_t *failedOut, uint32_t *blockedSecOut) __attribute__((weak_import));
+extern uint64_t native_aks_keybag_secret_epoch(void) __attribute__((weak_import));
 static int unixnu_aks_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   struct sheng_aks_diag *diag = IOMallocData(sizeof *diag);
@@ -321,6 +332,16 @@ static int unixnu_aks_diag SYSCTL_HANDLER_ARGS {
         }
       }
     }
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    diag->acm_stage = SHENG_FAIRPLAY_LOAD(native_acm_stage);
+    diag->acm_opens = SHENG_FAIRPLAY_LOAD(native_acm_opens);
+    diag->acm_calls = SHENG_FAIRPLAY_LOAD(native_acm_calls);
+    diag->acm_contexts = SHENG_FAIRPLAY_LOAD(native_acm_contexts);
+    diag->acm_last_op = SHENG_FAIRPLAY_LOAD(native_acm_last_op);
+    if (&native_acm_last_rc) diag->acm_last_rc = __atomic_load_n(&native_acm_last_rc, __ATOMIC_RELAXED);
+    diag->acm_note_verified = SHENG_FAIRPLAY_LOAD(native_acm_note_verified);
+    diag->acm_clear_verified = SHENG_FAIRPLAY_LOAD(native_acm_clear_verified);
+#endif
     diag->kb_enabled = &native_aks_keybag_enabled ? (uint32_t)(native_aks_keybag_enabled() > 0) : 0u;
     if (diag->kb_enabled && &native_aks_query_keybag_state) {
       _Bool has_passcode = 0, locked = 0;
@@ -331,7 +352,7 @@ static int unixnu_aks_diag SYSCTL_HANDLER_ARGS {
       diag->kb_sls = locked ? 1u : (has_passcode ? 0u : 3u);
       diag->kb_failed = failed;
       diag->kb_blocked = blocked;
-      diag->kb_epoch = 0u;
+      diag->kb_epoch = &native_aks_keybag_secret_epoch ? (uint32_t)native_aks_keybag_secret_epoch() : 0u;
     }
     const size_t length = sheng_aks_diag_text(diag, text, SHENG_AKS_DIAG_TEXT);
     error = SYSCTL_OUT(req, text, length);

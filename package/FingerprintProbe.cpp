@@ -958,10 +958,20 @@ static int sheng_fp_acm_add_match(const ShengFpAcmMatch *in) {
     return rc;
 }
 #else
-static int sheng_fp_acm_add_match(const ShengFpAcmMatch *) {
-    // iPadOS 27.3.1 (24C101) ships AppleSEPCredentialManager rather than the macOS
-    // software AppleCredentialManager kext; Touch ID unlock uses AppleKeyStore BioUnlock.
-    return ENOTSUP;
+extern "C" {
+void native_acm_set_biometry_present(int present) __attribute__((weak_import));
+int32_t native_acm_note_biometry_matched(const uint8_t handle[16],
+                                         uint32_t userId,
+                                         const uint8_t identityUuid[16]) __attribute__((weak_import));
+}
+
+static int sheng_fp_acm_add_match(const ShengFpAcmMatch *in) {
+    if (!in || in->acm_context_len < 16u) return EINVAL;
+    if (!&native_acm_note_biometry_matched) return ENOTSUP;
+    const int32_t rc = native_acm_note_biometry_matched(in->acm_context,
+                                                        in->user_id,
+                                                        in->identity_uuid);
+    return rc == 0 ? 0 : EIO;
 }
 #endif
 
@@ -1215,6 +1225,9 @@ void fpThread(void *, wait_result_t) {
     // Bring up the Qualcomm QSEE TrustZone channel (SHMBridge -> clientEnv -> CAppLoader -> fpcsheng.mbn).
     probeQseeChannel();
     fpCtlRegister();
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    if (&native_acm_set_biometry_present) native_acm_set_biometry_present(1);
+#endif
     char line[256];
     if (sheng_fp_format_status(&gFp.state, line, sizeof line) > 0)
         IOLog("[fingerprint] ready: %s\n", line);

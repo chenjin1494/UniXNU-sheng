@@ -32,10 +32,21 @@ extern "C" volatile int native_owner_data_status __attribute__((weak_import));
 extern "C" int32_t native_aks_keybag_load_slots(const uint8_t *slot0, const uint8_t *slot1) __attribute__((weak_import));
 extern "C" void native_keyevents_static_init(void) __asm__("__GLOBAL__sub_I_NativeKeyStoreEvents.cpp");
 extern "C" IOService *native_keyevents_allocate(void);
+#if defined(SHENG_NATIVE_ACM) && SHENG_NATIVE_ACM && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+extern "C" void native_acm_static_init(void) __asm__("__GLOBAL__sub_I_NativeCredentialManager.cpp");
+extern "C" IOService *native_acm_allocate(void);
+#endif
 extern "C" {
 volatile uint32_t native_keyevents_stage, native_keyevents_refused_opens;
 volatile int native_keyevents_status = -1;
 volatile uint64_t native_keyevents_service;
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+volatile uint32_t native_acm_stage, native_acm_opens, native_acm_calls, native_acm_contexts, native_acm_last_op;
+volatile uint32_t native_acm_note_verified, native_acm_clear_verified;
+volatile int32_t native_acm_last_rc;
+volatile int native_acm_status = -1;
+volatile uint64_t native_acm_service;
+#endif
 void native_keyevents_open_refused(void) {
     __atomic_add_fetch(&native_keyevents_refused_opens, 1u, __ATOMIC_RELAXED);
 }
@@ -403,6 +414,38 @@ static void native_keyevents_probe(void) {
     native_keyevents_status = kIOReturnSuccess;
     native_keyevents_stage = 3;
 }
+#if defined(SHENG_NATIVE_ACM) && SHENG_NATIVE_ACM && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+static void native_acm_probe(void) {
+    if (native_acm_stage || !native_aks_state_enabled()) return;
+    const OSSymbol *name = OSSymbol::withCString("AppleCredentialManager");
+    bool absent = name && !OSMetaClass::getMetaClassWithName(name);
+    OSSafeReleaseNULL(name);
+    if (!absent) return;
+    native_acm_stage = 1;
+    native_acm_status = kIOReturnNotPermitted;
+    IOService *provider = IOService::getResourceService();
+    if (!provider) return;
+    void *handle = OSMetaClass::preModLoad(g_kernel_kmod_info.name);
+    if (!handle) return;
+    native_acm_static_init();
+    native_acm_status = OSMetaClass::postModLoad(handle);
+    if (native_acm_status) return;
+    native_acm_stage = 2;
+    IOService *service = native_acm_allocate();
+    bool initialized = service && service->init();
+    bool attached = initialized && service->attach(provider);
+    bool started = attached && service->start(provider);
+    if (!started) {
+        if (attached) service->detach(provider);
+        OSSafeReleaseNULL(service);
+        native_acm_status = kIOReturnError;
+        return;
+    }
+    native_acm_service = (uintptr_t)service;
+    native_acm_status = kIOReturnSuccess;
+    native_acm_stage = 3;
+}
+#endif
 volatile uint32_t native_keystore_stage;
 volatile int native_keystore_load_status = -1;
 volatile uint64_t native_keystore_service;
@@ -412,6 +455,9 @@ __attribute__((noinline)) void native_keystore_checkpoint(void) {
 }
 void native_keystore_probe(void) {
     native_keyevents_probe();
+#if defined(SHENG_NATIVE_ACM) && SHENG_NATIVE_ACM && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    native_acm_probe();
+#endif
     unsigned enabled = 0;
     if (!PE_parse_boot_argn("offline-keystore", &enabled, sizeof(enabled)) || enabled != 1 ||
         native_keystore_stage) return;
