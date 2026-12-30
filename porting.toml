@@ -962,6 +962,12 @@ reference = "drivers/NativeTouchID"
 command = "python3 scripts/check-fingerprint-app-host.py && python3 ../UniXNU/scripts/check-fingerprint-runtime-host.py --device . && python3 ../UniXNU/drivers/AppleKeyStoreState/test_closed_boundary.py && python3 ../UniXNU/drivers/AppleKeyStoreState/test_keybag_crypto.py"
 result = "Switched from legacy scripts/fp/sheng_bkdm1.m + NativeCredentialManager to upstream AppleKeyStoreState@25b0619 (#12/#13) with minimal FIX-28 iPadOS 27 selectors (1/2/5/16/30/33/135 + two-phase ChangeSecret, ed31255) and upstream drivers/NativeTouchID (efd6177) ported to iPadOS 27 (arm64e sheng-biometricd, stubs-ios, notify.h + performDisplayStatusChangedCommand:, org.unixnu.biometrickitd.mesa.plist, FingerprintProbe non-macOS ACM guard). All host checks, macOS+iPadOS builds, codesign/otool checks, and 8-thread AKS TSan PASS; pending live verification."
 
+[[area.evidence]]
+kind = "device"
+reference = "drivers/NativeTouchID"
+command = "fastboot flash boot_b boot-12gb-authdiag13.img (554eeb05) && Settings -> Touch ID & Passcode + sysctl kern.unixnu_fingerprint kern.unixnu_aks_diag kern.unixnu_disp_diag"
+result = "Live-verified merged upstream + AppleKeyStoreState@ed31255 + NativeTouchID iPadOS 27 port (boot-12gb-authdiag13.img 554eeb05, kernel.macho a7267377, payload.img d8e52186, SSH_OK at 38s): biometrickitd (PID 106, 199472 B) runs cleanly with /private/var/db/sheng-touchid/{catacomb,protected_config.plist}; Settings -> Touch ID & Passcode loads completely over XPC with zero crashes; kern.unixnu_fingerprint stage=4 powered=1 err=0 qsee=7 ta=0x4; kern.unixnu_aks_diag enabled=1 stage=3 calls=2599; DPU9 direct scanout flips=399 mapfail=0 copied=0 uerr=0. Physical finger enrollment and lock-screen unlock await manual touch test."
+
 [[area]]
 id = "keyboard"
 status = "device-verified"
