@@ -1550,6 +1550,9 @@ extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_imp
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern volatile uint32_t native_buttons_trace[16] __attribute__((weak_import));
+extern volatile uint32_t native_buttons_trace_idx __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_dbg[16] __attribute__((weak_import));
 extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
 extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
@@ -1666,6 +1669,12 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
       "[swap stats] validated=%u kicks=%u in_flight=%u not_ready=%u no_head=%u latch=%u fence_waits=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u longest=%uus max_depth=%u\n";
     const volatile uint32_t *w = native_legacy_swapstat;
     DD_PUT(f_sw, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[15]);
+  }
+  if (&native_legacy_swap_dbg) {
+    static const char f_swd[] BL_DC_STR =
+      "[swap dbg] vb=%u vwb=%u vdup=%u vid=%u vupd=0x%x vopt2=%u rfail=%u rid=%u pre=%u post=%u to=%u flg=0x%x to8636=%u toid=%u kblk=%u kskip=0x%x\n";
+    const volatile uint32_t *g = native_legacy_swap_dbg;
+    DD_PUT(f_swd, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
   }
   if (&native_dpu9_stats && native_dpu9_stats[0] != 0) {
     static const char f_dpu9[] BL_DC_STR =
@@ -1807,6 +1816,22 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+    if (bs) {
+      static const char f_btn[] BL_DC_STR =
+        "[btn diag] mask=0x%x apid=%d/%d other=%d err=%d spur=%d idx=%u";
+      const uint32_t tidx = &native_buttons_trace_idx ? native_buttons_trace_idx : 0u;
+      DD_PUT(f_btn, bs[3], bs[4], bs[5], bs[6], bs[8], bs[9], tidx);
+      if (&native_buttons_trace && tidx) {
+        const unsigned count = tidx < 4u ? tidx : 4u;
+        static const char f_be[] BL_DC_STR = " %u:0x%08x";
+        for (unsigned bi = 0; bi < count; ++bi) {
+          const unsigned slot = (tidx - 1u - bi) & 7u;
+          DD_PUT(f_be, native_buttons_trace[slot * 2u], native_buttons_trace[slot * 2u + 1u]);
+        }
+      }
+      static const char f_nl[] BL_DC_STR = "\n";
+      DD_PUT(f_nl);
+    }
   }
   if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
     static const char f_sdp[] BL_DC_STR =
@@ -2621,6 +2646,94 @@ static int unixnu_fb_frame_sysctl SYSCTL_HANDLER_ARGS {
 static const char d_fb_frame[] BDE_DC = "Root-only downsampled RGB565 framebuffer snapshot (SHFB header)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fb_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
             unixnu_fb_frame_sysctl, "S", d_fb_frame);
+
+static int unixnu_fb_frame_hd_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  IOLock *lock = kvm_fb_get_lock();
+  if (!lock) return ENOMEM;
+  IOLockLock(lock);
+
+  PE_Video video = {};
+  uint16_t flags = 0u;
+  const uint32_t flip_count = &native_legacy_direct ? native_legacy_direct[0] : 0u;
+  if (!(&native_gop_virtual && native_gop_virtual && !PE_current_console(&video) &&
+        video.v_depth == 32 && video.v_width >= 4 && video.v_height >= 4 &&
+        video.v_width <= 16384 && video.v_height <= 16384 &&
+        video.v_rowBytes >= video.v_width * 4)) {
+    struct kvm_fb_header hdr = {
+      .magic = KVM_FB_MAGIC,
+      .version = KVM_FB_VERSION,
+      .flip_count = flip_count,
+      .width = 0u,
+      .height = 0u,
+      .format = KVM_FB_FMT_RGB888,
+      .flags = KVM_FB_FLAG_NO_GOP,
+      .src_width = 0u,
+      .src_height = 0u,
+      .pixel_bytes = 0u,
+      .reserved = 0u,
+    };
+    IOLockUnlock(lock);
+    return SYSCTL_OUT(req, &hdr, sizeof hdr);
+  }
+  const uint32_t dst_w = (video.v_width >= KVM_FB_HD_W) ? KVM_FB_HD_W : (uint32_t)video.v_width;
+  const uint32_t dst_h = (video.v_height >= KVM_FB_HD_H) ? KVM_FB_HD_H : (uint32_t)video.v_height;
+  const size_t pix_bytes = (size_t)dst_w * dst_h * 3u;
+  const size_t full_bytes = sizeof(struct kvm_fb_header) + pix_bytes;
+
+  if (req->oldptr == USER_ADDR_NULL) {
+    IOLockUnlock(lock);
+    req->oldidx = full_bytes;
+    return 0;
+  }
+
+  uint8_t *buf = (uint8_t *)IOMallocAligned(full_bytes, PAGE_SIZE);
+  if (!buf) {
+    IOLockUnlock(lock);
+    return ENOMEM;
+  }
+  if (!flip_count) flags |= KVM_FB_FLAG_DIRECT_BOOT;
+  int snap_ok = 1;
+  if (flip_count) {
+    if (&native_legacy_direct_snapshot_ok) {
+      snap_ok = native_legacy_direct_snapshot_ok() ? 1 : 0;
+    } else if (&native_legacy_direct_snapshot) {
+      native_legacy_direct_snapshot();
+    }
+  }
+  if (!snap_ok) flags |= KVM_FB_FLAG_SNAP_SKIPPED;
+  if (kvm_downsample_bgrx_to_rgb888(
+          (const uint8_t *)(uintptr_t)native_gop_virtual,
+          (uint32_t)video.v_width, (uint32_t)video.v_height,
+          (uint32_t)video.v_rowBytes,
+          buf + sizeof(struct kvm_fb_header), dst_w, dst_h) != 0) {
+    IOLockUnlock(lock);
+    IOFreeAligned(buf, full_bytes);
+    return EIO;
+  }
+  IOLockUnlock(lock);
+
+  struct kvm_fb_header *hdr = (struct kvm_fb_header *)buf;
+  hdr->magic = KVM_FB_MAGIC;
+  hdr->version = KVM_FB_VERSION;
+  hdr->flip_count = flip_count;
+  hdr->width = (uint16_t)dst_w;
+  hdr->height = (uint16_t)dst_h;
+  hdr->format = KVM_FB_FMT_RGB888;
+  hdr->flags = flags;
+  hdr->src_width = (uint16_t)video.v_width;
+  hdr->src_height = (uint16_t)video.v_height;
+  hdr->pixel_bytes = (uint32_t)pix_bytes;
+  hdr->reserved = 0u;
+
+  const int error = SYSCTL_OUT(req, buf, full_bytes);
+  IOFreeAligned(buf, full_bytes);
+  return error;
+}
+static const char d_fb_frame_hd[] BDE_DC = "Root-only HD 1524x1016 RGB888 framebuffer snapshot (SHFB header)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_fb_frame_hd, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_fb_frame_hd_sysctl, "S", d_fb_frame_hd);
 
 static int unixnu_input_touch_sysctl SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)

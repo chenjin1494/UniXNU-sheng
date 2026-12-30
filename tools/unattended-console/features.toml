@@ -457,6 +457,15 @@ porting_area = "display"
 description = "Root-only downsampled RGB565 framebuffer snapshot (SHFB header)"
 
 [[sysctl]]
+name = "kern.unixnu_fb_frame_hd"
+group = "display"
+label = "高清帧缓冲截图 (KVM HD)"
+access = "rd"
+type = "opaque"
+porting_area = "display"
+description = "Root-only HD 1524x1016 RGB888 framebuffer snapshot (SHFB header)"
+
+[[sysctl]]
 name = "kern.unixnu_input_touch"
 group = "input"
 label = "远程触控注入 (KVM)"
@@ -477,6 +486,9 @@ porting_area = "input"
 description = "Root-only synthetic button press (power=2, vol+=4, vol-=8)"
 
 # ---- Host Tests ----
+
+# The external FIX-12 EnvCheck fixture runs its guide and icon checks in
+# iOS-Env-Check/scripts/run_tests.sh on the Xcode host, outside this console.
 
 [[test]]
 id = "kvm-core"
@@ -549,6 +561,12 @@ id = "wifi-log-export"
 label = "Wi-Fi 日志导出测试"
 cmd = ["python3", "scripts/check-wifi-log-export-host.py"]
 script = "scripts/check-wifi-log-export-host.py"
+
+[[test]]
+id = "button-probe"
+label = "按键 sink seqlock、有界 IRQ SPMI 与读失败保状态单测"
+cmd = ["python3", "scripts/check-button-probe-host.py"]
+script = "scripts/check-button-probe-host.py"
 
 [[test]]
 id = "console-sync"

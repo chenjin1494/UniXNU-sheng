@@ -177,6 +177,39 @@ class KvmBridge:
                 }
             raise SafetyError("Kernel returned UNCHANGED before any full frame was cached; retry")
 
+    def fetch_frame_hd(self) -> dict:
+        rc, out, err = self._exec_root("sysctl -b kern.unixnu_fb_frame_hd", binary=True, timeout=15.0)
+        if rc != 0:
+            raise SafetyError(
+                f"kern.unixnu_fb_frame_hd failed (rc={rc}): {err.strip() or 'kernel missing HD KVM sysctl?'}"
+            )
+        raw = out if isinstance(out, bytes) else out.encode()
+        parsed = parse_fb_frame(raw)
+        if parsed["no_gop"]:
+            return {"meta": parsed, "png": b""}
+        if parsed["format"] != 2:
+            raise SafetyError(f"Unexpected HD frame format: {parsed['format']}")
+        w = int(parsed["width"])
+        h = int(parsed["height"])
+        pix = parsed["pixels"]
+        rows = bytearray()
+        stride = w * 3
+        for y in range(h):
+            rows.append(0)
+            off = y * stride
+            rows.extend(pix[off:off + stride])
+
+        def _chunk(tag: bytes, data: bytes) -> bytes:
+            return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xffffffff)
+
+        png = (
+            b"\x89PNG\r\n\x1a\n"
+            + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
+            + _chunk(b"IDAT", zlib.compress(bytes(rows), level=6))
+            + _chunk(b"IEND", b"")
+        )
+        return {"meta": parsed, "png": png}
+
     def stats(self) -> dict:
         now = time.monotonic()
         with self._lock:

@@ -244,6 +244,20 @@ void native_hid_input_probe(void) {
             if(handle) {
                 native_hid_static_init();native_hid_input_meta_status=OSMetaClass::postModLoad(handle);
                 if(!native_hid_input_meta_status) {
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+                    unsigned buttons = 0;
+                    if (native_hid_power_key_allocate &&
+                        PE_parse_boot_argn("buttons", &buttons, sizeof buttons) && buttons == 1) {
+                        // Start the dedicated Consumer Control (0x0C/0x01) power/volume service before the
+                        // combined device so it claims the button sink without a transient dual-owner overwrite.
+                        IOService *powerKey = native_hid_power_key_allocate();
+                        const bool pkAttached = powerKey && powerKey->metaCast("IOHIDDevice") && powerKey->init() && powerKey->attach(resource);
+                        if (!pkAttached || !powerKey->start(resource)) {
+                            if (pkAttached) powerKey->detach(resource);
+                            OSSafeReleaseNULL(powerKey);
+                        }
+                    }
+#endif
                     IOService *device=native_hid_input_allocate();
                     native_hid_input_object=(uintptr_t)device;
                     bool valid=device && device->metaCast("IOHIDDevice") && device->init();
@@ -272,19 +286,6 @@ void native_hid_input_probe(void) {
                         thread_t guard=nullptr;
                         if(kernel_thread_start(digitizerPairGuard,device,&guard)==KERN_SUCCESS)thread_deallocate(guard);
                     }
-#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
-                    unsigned buttons = 0;
-                    if (started && native_hid_power_key_allocate &&
-                        PE_parse_boot_argn("buttons", &buttons, sizeof buttons) && buttons == 1) {
-                        // Dedicated Consumer Control (0x0C/0x01) power/volume key HID service for iPadOS 27.
-                        IOService *powerKey = native_hid_power_key_allocate();
-                        const bool pkAttached = powerKey && powerKey->metaCast("IOHIDDevice") && powerKey->init() && powerKey->attach(resource);
-                        if (!pkAttached || !powerKey->start(resource)) {
-                            if (pkAttached) powerKey->detach(resource);
-                            OSSafeReleaseNULL(powerKey);
-                        }
-                    }
-#endif
                     // The offline devices live for this bounded boot. Its
                     // service attachment and timer remain genuine live objects.
                 }

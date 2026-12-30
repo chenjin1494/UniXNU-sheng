@@ -4063,12 +4063,6 @@ void sheng_dpu9_backend_probe(void) {
         gUbwcLock = registry;
         gDpu9HwLock = hardware;
     }
-#ifndef SHENG_DPU9_HOST_TEST
-    unsigned ubwcMode = 0u;
-    if (PE_parse_boot_argn("dpu-ubwc", &ubwcMode, sizeof(ubwcMode)) && ubwcMode <= 2u) {
-        __atomic_store_n(&native_dpu9_ubwc_mode, int32_t(ubwcMode), __ATOMIC_RELEASE);
-    }
-#endif
     const int rc = native_dpu_register_backend(&gShengDpu9Ops);
     native_dpu9_stats[0] = (rc == 0) ? 1 : -2;
 }

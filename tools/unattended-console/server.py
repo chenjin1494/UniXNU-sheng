@@ -748,6 +748,26 @@ def make_handler(app: ConsoleApp):
                     self._send_json(HTTPStatus.OK, {"ok": True, "repos": app.git_status_summary()})
                 elif path == "/api/kvm/stats":
                     self._send_json(HTTPStatus.OK, {"ok": True, **app.kvm.stats()})
+                elif path == "/api/kvm/frame-hd":
+                    res = app.kvm.fetch_frame_hd()
+                    meta = res["meta"]
+                    if meta["no_gop"]:
+                        self._send_json(HTTPStatus.OK, {"ok": False, "no_gop": True, "error": "GOP framebuffer unavailable"})
+                    else:
+                        png = res["png"]
+                        self.send_response(HTTPStatus.OK)
+                        self.send_header("Content-Type", "image/png")
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("Content-Length", str(len(png)))
+                        self.send_header("X-Kvm-Flip", str(meta["flip_count"]))
+                        self.send_header("X-Kvm-Width", str(meta["width"]))
+                        self.send_header("X-Kvm-Height", str(meta["height"]))
+                        self.send_header("X-Kvm-Src-Width", str(meta["src_width"]))
+                        self.send_header("X-Kvm-Src-Height", str(meta["src_height"]))
+                        self.send_header("X-Kvm-Flags", str(meta["flags"]))
+                        self._send_security_headers()
+                        self.end_headers()
+                        self.wfile.write(png)
                 elif path == "/api/kvm/frame":
                     since = int(qs.get("since", ["0"])[0] or 0)
                     use_z = qs.get("z", ["1"])[0] != "0"

@@ -17,6 +17,7 @@ extern "C" {
 #define KVM_FB_MAGIC           0x42464853u /* "SHFB" little-endian */
 #define KVM_FB_VERSION         1u
 #define KVM_FB_FMT_RGB565      1u
+#define KVM_FB_FMT_RGB888      2u
 
 #define KVM_FB_FLAG_UNCHANGED    (1u << 0)
 #define KVM_FB_FLAG_DIRECT_BOOT  (1u << 1)
@@ -25,6 +26,8 @@ extern "C" {
 
 #define KVM_FB_DEFAULT_W         762u
 #define KVM_FB_DEFAULT_H         508u
+#define KVM_FB_HD_W              1524u
+#define KVM_FB_HD_H              1016u
 #define KVM_FB_MIN_INTERVAL_NS   100000000ull  /* <= 10 fps */
 #define KVM_FB_KEYFRAME_NS       2000000000ull /* forced full frame every 2 s */
 
@@ -116,6 +119,42 @@ KVM_INLINE int kvm_downsample_bgrx_to_rgb565(
             const uint32_t bgrx = (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
                                   ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
             out[x] = kvm_bgrx_to_rgb565(bgrx);
+        }
+    }
+    return 0;
+}
+
+KVM_INLINE int kvm_downsample_bgrx_to_rgb888(
+    const uint8_t *src, uint32_t src_w, uint32_t src_h, uint32_t src_stride,
+    uint8_t *dst, uint32_t dst_w, uint32_t dst_h
+) {
+    if (!src || !dst || !src_w || !src_h || !dst_w || !dst_h) return -1;
+    if (src_stride < src_w * 4u) return -1;
+    const int box2x2 = (src_w == dst_w * 2u && src_h == dst_h * 2u);
+    for (uint32_t y = 0; y < dst_h; ++y) {
+        uint8_t *out = dst + (size_t)y * dst_w * 3u;
+        if (box2x2) {
+            const uint8_t *r0 = src + (size_t)(y * 2u) * src_stride;
+            const uint8_t *r1 = r0 + src_stride;
+            for (uint32_t x = 0; x < dst_w; ++x) {
+                const uint8_t *p00 = r0 + (size_t)(x * 2u) * 4u;
+                const uint8_t *p01 = p00 + 4u;
+                const uint8_t *p10 = r1 + (size_t)(x * 2u) * 4u;
+                const uint8_t *p11 = p10 + 4u;
+                out[x * 3u + 0u] = (uint8_t)(((uint32_t)p00[2] + p01[2] + p10[2] + p11[2] + 2u) >> 2);
+                out[x * 3u + 1u] = (uint8_t)(((uint32_t)p00[1] + p01[1] + p10[1] + p11[1] + 2u) >> 2);
+                out[x * 3u + 2u] = (uint8_t)(((uint32_t)p00[0] + p01[0] + p10[0] + p11[0] + 2u) >> 2);
+            }
+        } else {
+            const uint32_t sy = (uint32_t)(((uint64_t)y * src_h) / dst_h);
+            const uint8_t *row = src + (size_t)sy * src_stride;
+            for (uint32_t x = 0; x < dst_w; ++x) {
+                const uint32_t sx = (uint32_t)(((uint64_t)x * src_w) / dst_w);
+                const uint8_t *p = row + (size_t)sx * 4u;
+                out[x * 3u + 0u] = p[2];
+                out[x * 3u + 1u] = p[1];
+                out[x * 3u + 2u] = p[0];
+            }
         }
     }
     return 0;

@@ -59,21 +59,12 @@ enum {
 #define SHENG_FP_QSEE_RSP_BYTES     4u
 #define SHENG_FP_QSEE_CMD_BUF_BYTES 4096u
 #define SHENG_FP_CTL_NAME           "org.unixnu.fingerprint"
-#define SHENG_FP_IOKIT_SERVICE      "AppleBiometricServices"
-#define SHENG_FP_IOKIT_CLIENT       "AppleBiometricServicesUserClient"
-#define SHENG_FP_SEL_GET_STATUS     0u
-#define SHENG_FP_SEL_RESET          1u
-#define SHENG_FP_SEL_LOAD_KM        2u
-#define SHENG_FP_SEL_SEND_TA_CMD    3u
-#define SHENG_FP_SEL_BIO_UNLOCKED   4u
-#define SHENG_FP_SEL_ACM_MATCH      5u
 #define SHENG_FP_CTL_VERSION        1u
 #define SHENG_FP_CTL_GET_STATUS     1
 #define SHENG_FP_CTL_RESET          2
 #define SHENG_FP_CTL_LOAD_KM        3
 #define SHENG_FP_CTL_SELECT_TA      4
 #define SHENG_FP_CTL_BIO_UNLOCKED   5
-#define SHENG_FP_CTL_ACM_MATCH      6
 #define SHENG_FP_TA_SEL_FPC         0u
 #define SHENG_FP_TA_SEL_KM          1u
 #define SHENG_FP_CTL_MIN_CMD_BYTES  4u
@@ -81,12 +72,18 @@ enum {
 #define SHENG_FP_KM_MAX_CMD_BYTES   (64u * 1024u)
 #define SHENG_FP_CTL_REQ_HDR_BYTES  4u
 #define SHENG_FP_CTL_RSP_HDR_BYTES  8u
+#define SHENG_FP_CTL_ACM_MATCH      6
 
 #define SHENG_FP_ACM_MAX_CTX        256u
 #define SHENG_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED 3u
 #define SHENG_FP_ACM_BIO_FLAG_TOUCHID 0x04u
 #define SHENG_FP_ACM_SCOPE_CONTEXT  1u
-#define SHENG_FP_ACM_SCOPE_GLOBAL   2u
+#define SHENG_FP_ACM_PROP_BIO_FLAGS 0x0065u
+#define SHENG_FP_ACM_PROP_KEYBAG_UUID 0x0064u
+#define SHENG_FP_ACM_PROP_BIO_IDENTITY_UUID 0x012Cu
+#define SHENG_FP_ACM_PROP_BIO_DB_HASH 0x012Du
+#define SHENG_FP_ACM_PROP_BIO_CATACOMB_UUID 0x012Eu
+#define SHENG_FP_ACM_PROP_BIO_USER_ID 0x0131u
 
 typedef struct {
     uint32_t user_id;

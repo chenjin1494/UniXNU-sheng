@@ -57,7 +57,20 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.intelligenceplatformd,com.apple.intelligenceflowd,com.apple.intelligencecontextd,"
  "com.apple.intelligencetasksd,com.apple.fitnessintelligenced,com.apple.batteryintelligenced,"
  "com.apple.generativeexperiencesd,com.apple.triald,com.apple.analyticsd,"
- "com.apple.proactiveeventtrackerd,com.apple.biomed,com.apple.filesystems.fskitd"
+ "com.apple.proactiveeventtrackerd,com.apple.biomed,com.apple.filesystems.fskitd,"
+ // FIX-33: verified 24C101 crash-loop / idle-burning daemons (confirmed via System/Library/xpc/launchd.plist and binary inspection):
+ // accessoryupdaterd spawns UARPUpdaterServiceUSBPD; bookdatastored is Apple Books sync; gamed is Game Center;
+ // com.apple.asd (/usr/libexec/asd, MachService com.apple.asd.scoring, CoreAS anti-spam) is unrelated to com.apple.appstored.
+ "com.apple.accessoryupdaterd,com.apple.bookdatastored,com.apple.asd,com.apple.gamed,"
+ // Boot-stall trim: pure telemetry, analytics, diagnostic push, and OTA crash/tasking daemons verified against 24C101 launchd.plist.
+ // Keep ReportCrash, siriactionsd, appstored, amsengagementd, familycircled, fitcore, and symptomsd intact.
+ "com.apple.wifianalyticsd,com.apple.audioanalyticsd,com.apple.inputanalyticsd,"
+ "com.apple.osanalytics.osanalyticshelper,com.apple.metrickitd,com.apple.cloudtelemetryd,"
+ "com.apple.tailspind,com.apple.OTACrashCopier,com.apple.OTATaskingAgent,"
+ "com.apple.diagnosticspushd,com.apple.diagnosticservicesd,com.apple.enhancedloggingd,"
+ "com.apple.geoanalyticsd,com.apple.appinstallationmetricsd,com.apple.usbctelemetryd,"
+ "com.apple.libsqlite3.dbtelemetryd,com.apple.diagnosticscheckupd,com.apple.hangtelemetryd,"
+ "com.apple.hangreporter,com.apple.ecosystemanalyticsd,com.apple.perfdiagsselfenabled"
 #endif
  ;
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
@@ -270,5 +283,9 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  sheng_watchdog_policy_status=error;
  if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+#if defined(KERNEL) && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+ extern int xnusu_boot_preload_from_disk(void *, uint64_t) __attribute__((weak_import));
+ if (&xnusu_boot_preload_from_disk) (void)xnusu_boot_preload_from_disk(p, scratch);
+#endif
  return error;
 }

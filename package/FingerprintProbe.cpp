@@ -7,8 +7,6 @@
 #include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOService.h>
-#include <IOKit/IOUserClient.h>
-#include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
 #include <libkern/c++/OSData.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
@@ -20,18 +18,14 @@
 #include <sys/kern_control_private.h>
 #include <sys/kpi_mbuf.h>
 #include <sys/errno.h>
+#include <libkern/OSKextLibPrivate.h>
+#if __has_feature(ptrauth_calls)
+#include <ptrauth.h>
+#endif
 #include <string.h>
 #include "AppsSmmuLock.h"
 extern "C" {
 int native_aks_bio_unlocked(void) __attribute__((weak_import));
-void native_acm_set_biometry_present(int present) __attribute__((weak_import));
-int32_t native_acm_note_biometry_matched(const uint8_t handle[16],
-                                         const uint8_t identityUuid[16],
-                                         const uint8_t catacombUuid[16],
-                                         const uint8_t dbHash[32],
-                                         const uint8_t keybagUuid[16],
-                                         uint32_t userId,
-                                         uint32_t scope) __attribute__((weak_import));
 #include "TouchBoard.h"
 #include "QcomRpmh.h"
 #include "QcomTeeWire.h"
@@ -192,13 +186,6 @@ struct FpHw {
     uint32_t appLoader;
     uint32_t appController;
     uint32_t kmController;
-    uint32_t last_tgt;
-    uint32_t last_cmd;
-    uint32_t last_len;
-    uint32_t defunct_count;
-    uint32_t defunct_tgt;
-    uint32_t defunct_cmd;
-    uint32_t defunct_len;
     IOLock *cmdLock;
     kern_ctl_ref ctlRef;
 };
@@ -437,11 +424,6 @@ int qseeInvoke(uint32_t cxt, uint32_t op,
 int sendTaCmdLocked(uint32_t cmdBytes, int32_t &taStatusOut) {
     if (!gFp.appController || !gFp.qseeCmd.va || cmdBytes < SHENG_FP_CTL_MIN_CMD_BYTES || cmdBytes > gFp.qseeCmd.size)
         return -22;
-    const uint32_t tgt = (cmdBytes >= 4u) ? sheng_fp_get_le32(static_cast<const uint8_t *>(gFp.qseeCmd.va)) : 0u;
-    const uint32_t cmd = (cmdBytes >= 8u) ? sheng_fp_get_le32(static_cast<const uint8_t *>(gFp.qseeCmd.va) + 4u) : 0u;
-    gFp.last_tgt = tgt;
-    gFp.last_cmd = cmd;
-    gFp.last_len = cmdBytes;
     flushRange(gFp.qseeCmd.va, cmdBytes);
     uint8_t req[SHENG_FP_QSEE_REQ_BYTES], rspIn[SHENG_FP_QSEE_RSP_BYTES];
     uint8_t reqOut[SHENG_FP_QSEE_REQ_BYTES], rspOut[SHENG_FP_QSEE_RSP_BYTES];
@@ -466,16 +448,6 @@ int sendTaCmdLocked(uint32_t cmdBytes, int32_t &taStatusOut) {
     const int rc = qseeInvoke(gFp.appController, QTEE_COMPAT_OP_SEND_REQ, cib, 4, cob, 2, cobSizes,
                               cio, 4, nullptr, 0);
     flushRange(gFp.qseeCmd.va, cmdBytes);
-    if (rc == -3 && gFp.state.qsee_res == 0xffffffa6u) {
-        if (!gFp.defunct_count) {
-            gFp.defunct_tgt = tgt;
-            gFp.defunct_cmd = cmd;
-            gFp.defunct_len = cmdBytes;
-        }
-        gFp.defunct_count++;
-        IOLog("[fingerprint] fpcsheng defunct tgt=%u cmd=%u len=%u cnt=%u\n",
-              tgt, cmd, cmdBytes, gFp.defunct_count);
-    }
     if (rc != 0 || cobSizes[1] < SHENG_FP_QSEE_RSP_BYTES) return rc ? rc : -6;
     taStatusOut = static_cast<int32_t>(sheng_fp_get_le32(rspOut));
     return 0;
@@ -783,56 +755,232 @@ errno_t fpCtlGetOpt(kern_ctl_ref, uint32_t, void *, int opt, void *data, size_t 
     return 0;
 }
 
-static errno_t fpResetHardware(void) {
-    if (!gFp.cmdLock) return ENXIO;
-    IOLockLock(gFp.cmdLock);
-    if (!gFp.state.powered || !gFp.rst.va) {
-        IOLockUnlock(gFp.cmdLock);
-        return ENXIO;
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+struct ShengFpAcmApi {
+    uintptr_t contextCreateWithExternalForm;
+    uintptr_t contextDelete;
+    uintptr_t contextAddCredentialWithScope;
+    uintptr_t credentialCreate;
+    uintptr_t credentialDelete;
+    uintptr_t credentialSetProperty;
+    uintptr_t processRawCommand;
+    uintptr_t envSetVariable;
+};
+
+static ShengFpAcmApi gAcmApi;
+
+// 26C5035r com.apple.driver.AppleCredentialManager __TEXT_EXEC offsets.
+static constexpr uint64_t kAcmContextCreateWithExternalFormOff = 0x7b340;
+static constexpr uint64_t kAcmContextDeleteOff = 0x7b420;
+static constexpr uint64_t kAcmCredentialCreateOff = 0x7bc68;
+static constexpr uint64_t kAcmCredentialDeleteOff = 0x7bd20;
+static constexpr uint64_t kAcmCredentialSetPropertyOff = 0x74680;
+static constexpr uint64_t kAcmLibCallAddCredentialWithScopeOff = 0x73110;
+static constexpr uint64_t kAcmProcessRawCommandOff = 0xd280;
+static constexpr uint64_t kAcmEnvSetVariableOff = 0x374f0;
+
+static uint64_t sheng_fp_call4(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3)
+                     : "r"(x16)
+                     : "x4", "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+static uint64_t sheng_fp_call5(uintptr_t fn, uint64_t a0, uint64_t a1, uint64_t a2, uint64_t a3, uint64_t a4) {
+    register uint64_t x0 __asm__("x0") = a0;
+    register uint64_t x1 __asm__("x1") = a1;
+    register uint64_t x2 __asm__("x2") = a2;
+    register uint64_t x3 __asm__("x3") = a3;
+    register uint64_t x4 __asm__("x4") = a4;
+    register uintptr_t x16 __asm__("x16") = fn;
+    __asm__ volatile("blr x16"
+                     : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4)
+                     : "r"(x16)
+                     : "x5", "x6", "x7", "x8", "x9", "x10", "x11", "x12",
+                       "x13", "x14", "x15", "x17", "x30", "memory", "cc");
+    return x0;
+}
+
+typedef int (*ShengFpAcmTransport)(void *transportCtx, uint8_t opcode, void *reserved,
+                                   const void *inData, size_t inLen, void *outData, size_t *ioOutLen);
+
+static int sheng_fp_acm_transport(void *transportCtx, uint8_t opcode, void *reserved,
+                                  const void *inData, size_t inLen, void *outData, size_t *ioOutLen) {
+    (void)transportCtx;
+    (void)reserved;
+    if (inLen > 4096u) return -3;
+    const size_t total = 8u + inLen;
+    uint8_t *cmd = static_cast<uint8_t *>(IOMalloc(total));
+    if (!cmd) return -5;
+    const uint32_t magic = 0x53435244u;
+    memcpy(cmd, &magic, 4u);
+    cmd[4] = opcode;
+    cmd[5] = 0u;
+    cmd[6] = 0u;
+    cmd[7] = 0x02u;
+    if (inData && inLen > 0u) memcpy(cmd + 8u, inData, inLen);
+    uint32_t outLen32 = ioOutLen ? static_cast<uint32_t>(*ioOutLen) : 0u;
+    int rc = static_cast<int>(sheng_fp_call5(gAcmApi.processRawCommand,
+                                             reinterpret_cast<uintptr_t>(cmd), total,
+                                             reinterpret_cast<uintptr_t>(outData),
+                                             reinterpret_cast<uintptr_t>(&outLen32),
+                                             0xFFFFFFFFFFFFFFFFull));
+    if (ioOutLen) *ioOutLen = outLen32;
+    IOFree(cmd, total);
+    return rc;
+}
+
+static uint64_t sheng_fp_acm_transport_bits(void) {
+#if __has_feature(ptrauth_calls)
+    // LibCall_ACMContexAddCredentialWithScope authenticates the callback with
+    // blraa x21, x17 where x17 = 0xc82. C function pointers are signed with a
+    // type-derived discriminator, so strip and re-sign with ACM's modifier.
+    void *transport = ptrauth_strip(reinterpret_cast<void *>(&sheng_fp_acm_transport),
+                                    ptrauth_key_function_pointer);
+    transport = ptrauth_sign_unauthenticated(transport, ptrauth_key_function_pointer, 0xc82);
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#else
+    ShengFpAcmTransport transport = &sheng_fp_acm_transport;
+    uint64_t bits;
+    memcpy(&bits, &transport, sizeof(bits));
+    return bits;
+#endif
+}
+
+static bool sheng_fp_resolve_acm_api(void) {
+    if (gAcmApi.contextCreateWithExternalForm) return true;
+    OSKextLoadedKextSummaryHeader *summaries = gLoadedKextSummaries;
+    if (!summaries) {
+        IOLog("[fingerprint] ACM kext summaries unavailable\n");
+        return false;
     }
-    hwResetSet(&gFp, 0);
-    IOSleep(SHENG_FP_RESET_LOW_MS);
-    hwResetSet(&gFp, 1);
-    IOSleep(SHENG_FP_RESET_HIGH_MS);
-    gFp.state.reset_count++;
-    syncStats();
-    IOLockUnlock(gFp.cmdLock);
-    return 0;
+    uintptr_t textExec = 0;
+    size_t textExecSize = 0;
+    for (uint32_t i = 0; i < summaries->numSummaries; i++) {
+        OSKextLoadedKextSummary *summary = &summaries->summaries[i];
+        if (strncmp(summary->name, "com.apple.driver.AppleCredentialManager", sizeof(summary->name)) == 0) {
+            textExec = (uintptr_t)summary->text_exec_address;
+            textExecSize = (size_t)summary->text_exec_size;
+            break;
+        }
+    }
+    if (!textExec) {
+        IOLog("[fingerprint] AppleCredentialManager kext not found\n");
+        return false;
+    }
+    struct Entry { uintptr_t *slot; uint64_t offset; };
+    ShengFpAcmApi api{};
+    const Entry entries[] = {
+        {&api.contextCreateWithExternalForm, kAcmContextCreateWithExternalFormOff},
+        {&api.contextDelete, kAcmContextDeleteOff},
+        {&api.contextAddCredentialWithScope, kAcmLibCallAddCredentialWithScopeOff},
+        {&api.credentialCreate, kAcmCredentialCreateOff},
+        {&api.credentialDelete, kAcmCredentialDeleteOff},
+        {&api.credentialSetProperty, kAcmCredentialSetPropertyOff},
+        {&api.processRawCommand, kAcmProcessRawCommandOff},
+        {&api.envSetVariable, kAcmEnvSetVariableOff},
+    };
+    for (const Entry &entry : entries) {
+        if (entry.offset >= textExecSize) {
+            IOLog("[fingerprint] ACM symbol offset 0x%llx outside kext\n", entry.offset);
+            return false;
+        }
+        uintptr_t addr = textExec + (uintptr_t)entry.offset;
+        if (*(volatile uint32_t *)addr != 0xd503245fu) {
+            IOLog("[fingerprint] ACM symbol offset 0x%llx failed prologue check at %p\n", entry.offset, (void *)addr);
+            return false;
+        }
+        *entry.slot = addr;
+    }
+    gAcmApi = api;
+    return true;
 }
 
-static errno_t fpAcmMatch(const void *data, size_t len) {
-    if (!data || len < sizeof(ShengFpAcmMatch)) return EINVAL;
-    if (!&native_acm_note_biometry_matched) return ENOTSUP;
-    ShengFpAcmMatch match{};
-    memcpy(&match, data, sizeof match);
-    if (match.acm_context_len < 16u || match.acm_context_len > sizeof(match.acm_context)) return EINVAL;
-    const uint32_t scope = match.acm_scope ? match.acm_scope : SHENG_FP_ACM_SCOPE_CONTEXT;
-    const int32_t rc = native_acm_note_biometry_matched(match.acm_context,
-                                                       match.identity_uuid,
-                                                       match.catacomb_uuid,
-                                                       match.db_hash,
-                                                       match.keybag_uuid,
-                                                       match.user_id,
-                                                       scope);
-    if (rc != 0) IOLog("[fingerprint] native ACM biometry match failed rc=%d uid=%u scope=%u\n",
-                       rc, match.user_id, scope);
-    return rc == 0 ? 0 : EIO;
+static int sheng_fp_acm_add_match(const ShengFpAcmMatch *in) {
+    if (!in || in->acm_context_len == 0u || in->acm_context_len > sizeof(in->acm_context)) return EINVAL;
+    if (!sheng_fp_resolve_acm_api()) return ENOTSUP;
+    void *ctx = (void *)(uintptr_t)sheng_fp_call4(gAcmApi.contextCreateWithExternalForm,
+                                                  (uintptr_t)in->acm_context, in->acm_context_len, 0, 0);
+    if (!ctx) {
+        IOLog("[fingerprint] ACM context external form rejected len=%u\n", in->acm_context_len);
+        return EINVAL;
+    }
+    void *cred = nullptr;
+    int rc = (int)sheng_fp_call4(gAcmApi.credentialCreate, SHENG_FP_ACM_CRED_TYPE_BIOMETRY_MATCHED,
+                                 (uintptr_t)&cred, 0, 0);
+    if (rc != 0 || !cred) {
+        if (cred) (void)sheng_fp_call4(gAcmApi.credentialDelete, (uintptr_t)cred, 0, 0, 0);
+        (void)sheng_fp_call4(gAcmApi.contextDelete, (uintptr_t)ctx, false, 0, 0);
+        return rc ? rc : ENOMEM;
+    }
+    uint32_t bioFlags = SHENG_FP_ACM_BIO_FLAG_TOUCHID;
+    uint32_t uid = in->user_id;
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_FLAGS, (uintptr_t)&bioFlags, sizeof(bioFlags));
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_IDENTITY_UUID, (uintptr_t)in->identity_uuid, 16u);
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_CATACOMB_UUID, (uintptr_t)in->catacomb_uuid, 16u);
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_DB_HASH, (uintptr_t)in->db_hash, 32u);
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_BIO_USER_ID, (uintptr_t)&uid, sizeof(uid));
+    if (rc == 0) rc = (int)sheng_fp_call4(gAcmApi.credentialSetProperty, (uintptr_t)cred,
+                                         SHENG_FP_ACM_PROP_KEYBAG_UUID, (uintptr_t)in->keybag_uuid, 16u);
+    if (rc == 0) {
+        // ACM environment variable 6 is the available biometry type bitmask
+        // (bit 0 = Touch ID). Without it verifyPolicyBiometrics skips all
+        // credential checks. The Touch ID permission domain allows bit 0.
+        uint8_t biometryMask = 1u;
+        int envRc = (int)sheng_fp_call4(gAcmApi.envSetVariable, 0x10000000000ull, 6u,
+                                        (uintptr_t)&biometryMask, sizeof(biometryMask));
+        if (envRc != 0) IOLog("[fingerprint] ACM biometry availability set failed rc=%d\n", envRc);
+    }
+    if (rc == 0) {
+        uint32_t scope = in->acm_scope ? in->acm_scope : SHENG_FP_ACM_SCOPE_CONTEXT;
+        uint32_t dummyTransportCtx = 0;
+        rc = (int)sheng_fp_call5(gAcmApi.contextAddCredentialWithScope, sheng_fp_acm_transport_bits(),
+                                 (uintptr_t)&dummyTransportCtx, (uintptr_t)ctx, (uintptr_t)cred, scope);
+    }
+    (void)sheng_fp_call4(gAcmApi.credentialDelete, (uintptr_t)cred, 0, 0, 0);
+    (void)sheng_fp_call4(gAcmApi.contextDelete, (uintptr_t)ctx, false, 0, 0);
+    if (rc != 0) IOLog("[fingerprint] ACM biometry credential add failed rc=%d uid=%u len=%u\n",
+                       rc, uid, in->acm_context_len);
+    return rc;
 }
-
-static errno_t fpCopyStatus(ShengFpCtlStatus *statusOut) {
-    if (!statusOut) return EINVAL;
-    if (gFp.cmdLock) IOLockLock(gFp.cmdLock);
-    uint32_t lvl = 0;
-    if (hwIrqRead(&gFp, &lvl) == 0) sheng_fp_observe_irq(&gFp.state, lvl, nowMs());
-    sheng_fp_fill_ctl_status(&gFp.state, gFp.qseeCmd.size, statusOut);
-    statusOut->reserved = gFp.kmController;
-    if (gFp.cmdLock) IOLockUnlock(gFp.cmdLock);
-    return 0;
+#else
+static int sheng_fp_acm_add_match(const ShengFpAcmMatch *) {
+    // iPadOS 27.3.1 (24C101) ships AppleSEPCredentialManager rather than the macOS
+    // software AppleCredentialManager kext; Touch ID unlock uses AppleKeyStore BioUnlock.
+    return ENOTSUP;
 }
+#endif
 
 errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data, size_t len) {
     if (opt == SHENG_FP_CTL_RESET) {
-        return fpResetHardware();
+        if (!gFp.cmdLock) return ENXIO;
+        IOLockLock(gFp.cmdLock);
+        if (!gFp.state.powered || !gFp.rst.va) {
+            IOLockUnlock(gFp.cmdLock);
+            return ENXIO;
+        }
+        hwResetSet(&gFp, 0);
+        IOSleep(SHENG_FP_RESET_LOW_MS);
+        hwResetSet(&gFp, 1);
+        IOSleep(SHENG_FP_RESET_HIGH_MS);
+        gFp.state.reset_count++;
+        syncStats();
+        IOLockUnlock(gFp.cmdLock);
+        return 0;
     }
     if (opt == SHENG_FP_CTL_LOAD_KM) {
         return loadKmTa();
@@ -841,9 +989,6 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (!&native_aks_bio_unlocked) return ENOTSUP;
         return native_aks_bio_unlocked() == 0 ? 0 : EPERM;
     }
-    if (opt == SHENG_FP_CTL_ACM_MATCH) {
-        return fpAcmMatch(data, len);
-    }
     if (opt == SHENG_FP_CTL_SELECT_TA) {
         if (!unitinfo || !data || len < sizeof(uint32_t)) return EINVAL;
         uint32_t sel = 0;
@@ -851,6 +996,12 @@ errno_t fpCtlSetOpt(kern_ctl_ref, uint32_t, void *unitinfo, int opt, void *data,
         if (sel != SHENG_FP_TA_SEL_FPC && sel != SHENG_FP_TA_SEL_KM) return EINVAL;
         static_cast<FpCtlClient *>(unitinfo)->taSel = sel;
         return 0;
+    }
+    if (opt == SHENG_FP_CTL_ACM_MATCH) {
+        if (!data || len < sizeof(ShengFpAcmMatch)) return EINVAL;
+        ShengFpAcmMatch match{};
+        memcpy(&match, data, sizeof match);
+        return sheng_fp_acm_add_match(&match) == 0 ? 0 : EIO;
     }
     return ENOPROTOOPT;
 }
@@ -952,221 +1103,8 @@ errno_t fpCtlSend(kern_ctl_ref ctlref, uint32_t unit, void *unitinfo, mbuf_t m, 
     return enqRc;
 }
 
-static IOReturn fpIoReadInput(IOExternalMethodArguments *args, uint8_t *dst, size_t len) {
-    if (args->structureInputDescriptor) {
-        IOMemoryDescriptor *md = args->structureInputDescriptor;
-        if (md->getLength() < len) return kIOReturnBadArgument;
-        IOReturn prep = md->prepare(kIODirectionOut);
-        if (prep != kIOReturnSuccess) return prep;
-        size_t got = md->readBytes(0, dst, len);
-        md->complete(kIODirectionOut);
-        return got == len ? kIOReturnSuccess : kIOReturnVMError;
-    }
-    if (!args->structureInput || args->structureInputSize < len) return kIOReturnBadArgument;
-    memcpy(dst, args->structureInput, len);
-    return kIOReturnSuccess;
-}
-
-static size_t fpIoInputLength(IOExternalMethodArguments *args) {
-    if (args->structureInputDescriptor) return static_cast<size_t>(args->structureInputDescriptor->getLength());
-    return args->structureInput ? args->structureInputSize : 0u;
-}
-
-static size_t fpIoOutputCapacity(IOExternalMethodArguments *args) {
-    if (args->structureOutputDescriptor) return static_cast<size_t>(args->structureOutputDescriptor->getLength());
-    return args->structureOutput ? args->structureOutputSize : 0u;
-}
-
-static IOReturn fpIoWriteOutput(IOExternalMethodArguments *args, const uint8_t *src, size_t len) {
-    if (args->structureOutputDescriptor) {
-        IOMemoryDescriptor *md = args->structureOutputDescriptor;
-        if (md->getLength() < len) return kIOReturnNoSpace;
-        IOReturn prep = md->prepare(kIODirectionIn);
-        if (prep != kIOReturnSuccess) return prep;
-        size_t wrote = md->writeBytes(0, src, len);
-        md->complete(kIODirectionIn);
-        if (wrote != len) return kIOReturnVMError;
-        args->structureOutputDescriptorSize = static_cast<uint32_t>(len);
-        return kIOReturnSuccess;
-    }
-    if (!args->structureOutput || args->structureOutputSize < len) return kIOReturnNoSpace;
-    memcpy(args->structureOutput, src, len);
-    args->structureOutputSize = static_cast<uint32_t>(len);
-    return kIOReturnSuccess;
-}
-
-static IOReturn fpErrnoToIOReturn(errno_t e) {
-    switch (e) {
-    case 0: return kIOReturnSuccess;
-    case EINVAL: return kIOReturnBadArgument;
-    case ENOMEM: return kIOReturnNoMemory;
-    case EMSGSIZE: return kIOReturnNoSpace;
-    case ENOTSUP: return kIOReturnUnsupported;
-    case EPERM: return kIOReturnNotPermitted;
-    case ENXIO: return kIOReturnNotReady;
-    default: return kIOReturnError;
-    }
-}
-
-}  // namespace
-
-class AppleBiometricServicesUserClient final : public IOUserClient {
-    OSDeclareDefaultStructors(AppleBiometricServicesUserClient)
-public:
-    bool initWithTask(task_t owningTask, void *securityToken, UInt32 type, OSDictionary *properties) override {
-        if (clientHasPrivilege(owningTask, kIOClientPrivilegeAdministrator) != kIOReturnSuccess) {
-            return false;
-        }
-        return IOUserClient::initWithTask(owningTask, securityToken, type, properties);
-    }
-    IOReturn clientClose() override {
-        terminate();
-        return kIOReturnSuccess;
-    }
-    IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
-                            IOExternalMethodDispatch *, OSObject *, void *) override {
-        if (!args) return kIOReturnBadArgument;
-        switch (selector) {
-        case SHENG_FP_SEL_GET_STATUS: {
-            ShengFpCtlStatus status{};
-            (void)fpCopyStatus(&status);
-            return fpIoWriteOutput(args, reinterpret_cast<const uint8_t *>(&status), sizeof status);
-        }
-        case SHENG_FP_SEL_RESET:
-            return fpErrnoToIOReturn(fpResetHardware());
-        case SHENG_FP_SEL_LOAD_KM:
-            return fpErrnoToIOReturn(loadKmTa());
-        case SHENG_FP_SEL_SEND_TA_CMD: {
-            if (!args->scalarInput || args->scalarInputCount != 1 ||
-                !args->scalarOutput || args->scalarOutputCount < 1) {
-                return kIOReturnBadArgument;
-            }
-            const uint32_t taSel = static_cast<uint32_t>(args->scalarInput[0]);
-            if (taSel != SHENG_FP_TA_SEL_FPC && taSel != SHENG_FP_TA_SEL_KM) return kIOReturnBadArgument;
-            const size_t inLen = fpIoInputLength(args);
-            const size_t outCap = fpIoOutputCapacity(args);
-            const size_t maxLen = (taSel == SHENG_FP_TA_SEL_KM) ? SHENG_FP_KM_MAX_CMD_BYTES : SHENG_FP_CTL_MAX_CMD_BYTES;
-            if (inLen < ((taSel == SHENG_FP_TA_SEL_KM) ? SHENG_FP_CTL_MIN_CMD_BYTES : 16u) ||
-                inLen > maxLen || outCap < ((taSel == SHENG_FP_TA_SEL_KM) ? 4u : inLen)) {
-                return kIOReturnBadArgument;
-            }
-            if (!gFp.cmdLock) return kIOReturnNotReady;
-            if (taSel == SHENG_FP_TA_SEL_KM) {
-                uint8_t *reqBuf = static_cast<uint8_t *>(IOMallocData(inLen));
-                uint8_t *rspBuf = static_cast<uint8_t *>(IOMallocData(outCap));
-                if (!reqBuf || !rspBuf) {
-                    if (reqBuf) IOFreeData(reqBuf, inLen);
-                    if (rspBuf) IOFreeData(rspBuf, outCap);
-                    return kIOReturnNoMemory;
-                }
-                IOReturn rc = fpIoReadInput(args, reqBuf, inLen);
-                uint32_t rspOutLen = 0;
-                if (rc == kIOReturnSuccess) {
-                    IOLockLock(gFp.cmdLock);
-                    if (!gFp.kmController) {
-                        rc = kIOReturnNotReady;
-                    } else if (sendKmCmdLocked(reqBuf, static_cast<uint32_t>(inLen), rspBuf,
-                                               static_cast<uint32_t>(outCap), rspOutLen) != 0) {
-                        rc = kIOReturnIOError;
-                    }
-                    IOLockUnlock(gFp.cmdLock);
-                }
-                IOFreeData(reqBuf, inLen);
-                if (rc == kIOReturnSuccess) {
-                    rc = fpIoWriteOutput(args, rspBuf, rspOutLen);
-                    args->scalarOutput[0] = 0u;
-                    args->scalarOutputCount = 1u;
-                }
-                IOFreeData(rspBuf, outCap);
-                return rc;
-            }
-            uint8_t *buf = static_cast<uint8_t *>(IOMallocData(inLen));
-            if (!buf) return kIOReturnNoMemory;
-            IOReturn rc = fpIoReadInput(args, buf, inLen);
-            int32_t taStatus = -1;
-            if (rc == kIOReturnSuccess) {
-                IOLockLock(gFp.cmdLock);
-                if (!gFp.appController || !gFp.qseeCmd.va) {
-                    rc = kIOReturnNotReady;
-                } else if (inLen > gFp.qseeCmd.size) {
-                    rc = kIOReturnNoSpace;
-                } else {
-                    memcpy(gFp.qseeCmd.va, buf, inLen);
-                    if (sendTaCmdLocked(static_cast<uint32_t>(inLen), taStatus) == 0) {
-                        memcpy(buf, gFp.qseeCmd.va, inLen);
-                    } else {
-                        rc = kIOReturnIOError;
-                    }
-                }
-                IOLockUnlock(gFp.cmdLock);
-            }
-            if (rc == kIOReturnSuccess) {
-                rc = fpIoWriteOutput(args, buf, inLen);
-                args->scalarOutput[0] = static_cast<uint32_t>(taStatus);
-                args->scalarOutputCount = 1u;
-            }
-            IOFreeData(buf, inLen);
-            return rc;
-        }
-        case SHENG_FP_SEL_BIO_UNLOCKED:
-            if (!&native_aks_bio_unlocked) return kIOReturnUnsupported;
-            return native_aks_bio_unlocked() == 0 ? kIOReturnSuccess : kIOReturnNotPermitted;
-        case SHENG_FP_SEL_ACM_MATCH: {
-            const size_t inLen = fpIoInputLength(args);
-            if (inLen < sizeof(ShengFpAcmMatch)) return kIOReturnBadArgument;
-            ShengFpAcmMatch match{};
-            IOReturn rc = fpIoReadInput(args, reinterpret_cast<uint8_t *>(&match), sizeof match);
-            if (rc != kIOReturnSuccess) return rc;
-            return fpErrnoToIOReturn(fpAcmMatch(&match, sizeof match));
-        }
-        default:
-            return kIOReturnUnsupported;
-        }
-    }
-};
-OSDefineMetaClassAndStructors(AppleBiometricServicesUserClient, IOUserClient)
-
-class AppleBiometricServices final : public IOService {
-    OSDeclareDefaultStructors(AppleBiometricServices)
-public:
-    bool start(IOService *provider) override {
-        if (!IOService::start(provider)) return false;
-        setName(SHENG_FP_IOKIT_SERVICE);
-        if (!setProperty("IOUserClientClass", SHENG_FP_IOKIT_CLIENT)) {
-            IOService::stop(provider);
-            return false;
-        }
-        registerService();
-        return true;
-    }
-};
-OSDefineMetaClassAndStructors(AppleBiometricServices, IOService)
-
-namespace {
-
-static AppleBiometricServices *gBioService;
-static void fpPublishBiometricService(void) {
-    if (gBioService) return;
-    IOService *root = IOService::getServiceRoot();
-    if (!root) return;
-    AppleBiometricServices *svc = new AppleBiometricServices;
-    if (!svc) return;
-    if (!svc->init() || !svc->attach(root)) {
-        svc->release();
-        return;
-    }
-    if (!svc->start(root)) {
-        svc->detach(root);
-        svc->release();
-        return;
-    }
-    gBioService = svc;
-    IOLog("[fingerprint] published %s (%s)\n", SHENG_FP_IOKIT_SERVICE, SHENG_FP_IOKIT_CLIENT);
-}
-
 void fpCtlRegister() {
     if (gFp.ctlRef) return;
-    fpPublishBiometricService();
     kern_ctl_reg reg{};
     snprintf(reg.ctl_name, sizeof reg.ctl_name, "%s", SHENG_FP_CTL_NAME);
     reg.ctl_flags = CTL_FLAG_PRIVILEGED | CTL_FLAG_REG_EXTENDED;
@@ -1300,19 +1238,7 @@ void fpThread(void *, wait_result_t) {
 }  // namespace
 
 extern "C" int sheng_fp_status_text(char *out, size_t cap) {
-    if (!out || cap == 0) return -1;
-    int n = sheng_fp_format_status(&gFp.state, out, cap);
-    if (n <= 0) return n;
-    if ((size_t)n >= cap) return (int)(cap - 1);
-    const int extra = snprintf(out + n, cap - (size_t)n,
-                               " l=%u:%u:%u df=%u:%u:%u:%u",
-                               gFp.last_tgt, gFp.last_cmd, gFp.last_len,
-                               gFp.defunct_count, gFp.defunct_tgt, gFp.defunct_cmd, gFp.defunct_len);
-    if (extra > 0) {
-        if ((size_t)n + (size_t)extra >= cap) return (int)(cap - 1);
-        n += extra;
-    }
-    return n;
+    return sheng_fp_format_status(&gFp.state, out, cap);
 }
 
 static IORegistryEntry *gShengMesaNode;
@@ -1326,15 +1252,15 @@ static void sheng_fingerprint_publish_mesa_node(void)
     }
     IOService *node = new IOService;
     if (node && node->init()) {
-        // MobileGestalt HasMesa / MGIOKitHelper match IORegistryEntryGetName()
-        // (global name) while IODeviceTree:/arm-io/mesa needs the DT plane name.
+        // IOKit's device-tree queries (MobileGestalt HasMesa/MGIOKitHelper) match
+        // IORegistryEntryGetName(), which reads the entry's global name, while
+        // the node must also stay reachable as IODeviceTree:/arm-io/mesa.
         node->setName("mesa");
         node->setName("mesa", gIODTPlane);
         OSData *name = OSData::withBytes("mesa", 5);
         if (name) { node->setProperty("name", name); name->release(); }
         if (node->attachToParent(armio, gIODTPlane)) {
             gShengMesaNode = node;
-            if (&native_acm_set_biometry_present) native_acm_set_biometry_present(1);
             IOLog("[fingerprint] published /arm-io/mesa\n");
         } else {
             node->release();

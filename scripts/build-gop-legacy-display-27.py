@@ -478,26 +478,14 @@ extern "C" IOReturn qcom_dsi_backlight_set_nits(int32_t) {return kIOReturnUnsupp
 ) + '\n')
 compile_cpp(support, OUT / 'LegacyDisplaySupport27.o')
 # The keystore state service (AppleKeyStoreState) and its probe, unchanged from iPadOS 17.
-# On iPadOS 27 (not MACOS), also compile the clean-room software AppleCredentialManager
-# (NativeCredentialManager.cpp) with late OSMetaClass registration; macOS 27.3 keeps its stock kext.
 keystore_source = ROOT / 'kits/sheng/KeyStoreProbe.cpp'
-keystore_extra = ('-I', str(ROOT / 'drivers/AppleKeyStoreState')) + (('-DSHENG_NATIVE_ACM=1',) if not MACOS else ())
+keystore_extra = ('-I', str(ROOT / 'drivers/AppleKeyStoreState'))
 compile_cpp(keystore_source, OUT / 'KeyStoreProbe.o', keystore_extra)
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeKeyStoreEvents'], text=True), end='')
 keyevents = ROOT / 'build/apple-key-store-state'
 keyevents_late = keyevents / 'NativeKeyStoreEvents.late.o'
 run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeKeyStoreEvents.cpp',
      keyevents / 'NativeKeyStoreEvents.o', keyevents_late])
-acm_late_objects = []
-if not MACOS:
-    acm_src = ROOT / 'drivers/AppleKeyStoreState/NativeCredentialManager.cpp'
-    acm_obj = keyevents / 'NativeCredentialManager.o'
-    acm_late = keyevents / 'NativeCredentialManager.late.o'
-    compile_cpp(acm_src, acm_obj, ('-I', str(ROOT / 'drivers/AppleKeyStoreState')))
-    run([llvm / 'llvm-objcopy', '--remove-section=__DATA,__mod_init_func', '--globalize-symbol=__GLOBAL__sub_I_NativeCredentialManager.cpp',
-         acm_obj, acm_late])
-    acm_late_objects = [acm_late]
-    print('ACM: compiled clean-room software AppleCredentialManager (iPadOS 27 only)')
 print(run(['python3', ROOT / 'scripts/build-arm-driver.py', 'NativeGOPPresenter'], text=True), end='')
 gop = ROOT / 'build/native-gop-presenter'
 gop_late = gop / 'NativeGOPPresenter.late.o'
@@ -1244,7 +1232,7 @@ print(f'Board drivers: {len(board_objects)} objects')
 archive = OUT / 'libNativeLegacyDisplay.late.a'
 archive.unlink(missing_ok=True)
 run(['xcrun', 'ar', 'rcs', archive, late, OUT / 'original-bindings.o', OUT / 'original-addresses.o', OUT / 'LegacyDisplayProbe.o', OUT / 'LegacyDisplaySupport27.o', gop_late,
-     OUT / 'KeyStoreProbe.o', keyevents_late, *acm_late_objects, *input_objects])
+     OUT / 'KeyStoreProbe.o', keyevents_late, *input_objects])
 sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'drivers/GopFramebuffer/NativeLegacyRequest.h',
            ROOT / 'drivers/GopFramebuffer/NativeGOPPresenter.cpp', ROOT / 'drivers/GopFramebuffer/NativeGOPWire.h',
            ROOT / 'drivers/GopFramebuffer/NativeDpuBackend.h',
@@ -1259,8 +1247,6 @@ sources = [ROOT / 'drivers/GopFramebuffer/NativeLegacyDisplay.cpp', ROOT / 'driv
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreKeybagFile.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStorePasscodePolicy.h',
            ROOT / 'drivers/AppleKeyStoreState/NativeKeyStoreRefKey.h',
-           ROOT / 'drivers/AppleKeyStoreState/NativeCredentialManager.h',
-           ROOT / 'drivers/AppleKeyStoreState/NativeCredentialManager.cpp',
            ROOT / f'scripts/hid-device-{BUILD}.json', hid_probe]
 sources += [KITS / name for name in ('CpuFreqProbe.cpp', 'CpuFreqSnapshot.h', 'ThermalPolicy.h', 'ThermalProbe.h', 'ThermalProbe.cpp', 'ThermalLevel.h', 'ThermalLevel.cpp', 'GpuPowerProbe.cpp', 'GpuDcvsPolicy.h', 'GpuIfpc.h', 'GpuLlcc.h')]
 sources += [KITS / name for name in ('BluetoothProbe.cpp', 'BluetoothFirmware.h', 'BluetoothHciTrace.h', 'WcnPower.h')]
