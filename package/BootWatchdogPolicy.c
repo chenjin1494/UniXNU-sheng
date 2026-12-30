@@ -111,6 +111,8 @@ char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchd
     " gpu-owned-coherent=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 dpu-ubwc=2 dpu-vblank=1 als=2 kernel_stack_pages=2 vm_compression_limit=163840"
 #if XNU_TARGET_OS_OSX
     " cs-lazy=1 acm_fastsim=1 gpu-bundle-system=1 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
+    // The physical panel uses the macOS GPLite path for independent video and cursor planes.
+    ",WindowServer"
 #else
     " armcpu-idle-latency-us=20 gpu-dcvs-active-min=4 gpu-dcvs-span=2 gpu-dcvs-idle-ms=250 gpu-dcvs-boost-ms=300 gpu-async-bo-free=1"
 #endif
