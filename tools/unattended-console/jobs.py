@@ -59,6 +59,7 @@ class JobManager:
     def __init__(self, state_dir: Path, hub: EventHub) -> None:
         self.state_dir = state_dir.resolve()
         self.jobs_dir = self.state_dir / "jobs"
+        self.jobs_index_path = self.jobs_dir / "index.json"
         self.audit_path = self.state_dir / "audit.jsonl"
         self.jobs_dir.mkdir(parents=True, exist_ok=True)
         self.hub = hub
@@ -69,6 +70,49 @@ class JobManager:
         self._uefi_proc: subprocess.Popen | None = None
         self._uefi_log_path: Path | None = None
         self._uefi_lock = threading.RLock()
+        self._load_jobs_index()
+
+    def _load_jobs_index(self) -> None:
+        loaded: dict[str, dict] = {}
+        if self.jobs_index_path.is_file():
+            try:
+                raw = json.loads(self.jobs_index_path.read_text(encoding="utf-8"))
+                if isinstance(raw, list):
+                    for item in raw:
+                        if isinstance(item, dict) and item.get("id"):
+                            if item.get("status") == "running":
+                                item["status"] = "interrupted"
+                            loaded[str(item["id"])] = item
+            except Exception:
+                pass
+        # Backfill any orphaned *.log files not yet in index.json.
+        for log_file in sorted(self.jobs_dir.glob("*.log"), key=lambda p: p.stat().st_mtime, reverse=True)[:50]:
+            jid = log_file.stem
+            if jid not in loaded:
+                st = log_file.stat()
+                loaded[jid] = {
+                    "id": jid,
+                    "kind": "history",
+                    "title": jid,
+                    "cmd": [],
+                    "cwd": "",
+                    "status": "archived",
+                    "rc": None,
+                    "started_at": time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(st.st_mtime)),
+                    "started_epoch": st.st_mtime,
+                    "ended_at": None,
+                    "log_path": str(log_file),
+                }
+        self._jobs_meta = loaded
+
+    def _save_jobs_index_locked(self) -> None:
+        try:
+            items = sorted(self._jobs_meta.values(), key=lambda x: x.get("started_epoch", 0), reverse=True)[:100]
+            tmp = self.jobs_index_path.with_suffix(".tmp")
+            tmp.write_text(json.dumps(items, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            tmp.replace(self.jobs_index_path)
+        except Exception:
+            pass
 
     def audit(self, action: str, source_ip: str, params: dict, ok: bool, detail: str = "") -> dict:
         rec = {
@@ -144,6 +188,7 @@ class JobManager:
             }
             self._active_job = meta
             self._jobs_meta[job_id] = meta
+            self._save_jobs_index_locked()
 
         merged_env = os.environ.copy()
         merged_env.pop("SDKROOT", None)
@@ -188,6 +233,7 @@ class JobManager:
                     meta["ended_at"] = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime())
                     self._active_proc = None
                     self._active_job = None
+                    self._save_jobs_index_locked()
                 self.hub.publish("job_status", meta)
                 if on_done is not None:
                     try:
@@ -261,4 +307,13 @@ class JobManager:
                 proc.wait(timeout=3)
             except subprocess.TimeoutExpired:
                 proc.kill()
+                try:
+                    proc.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+        if proc is not None and proc.stdout is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
         return {"running": False, "pid": None, "log_path": str(self._uefi_log_path) if self._uefi_log_path else None}

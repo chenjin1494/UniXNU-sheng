@@ -90,6 +90,9 @@ class KvmBridge:
         self._latest_zlib: bytes = b""
         self._latest_seq = 0
         self._last_fetch_ts = 0.0
+        self._latest_hd_flip: int | None = None
+        self._latest_hd_png: bytes = b""
+        self._latest_hd_meta: dict | None = None
         self._frame_times: deque[float] = deque(maxlen=20)
         self._bytes_window: deque[tuple[float, int]] = deque(maxlen=30)
         self._ctrl_path = f"/tmp/unixnu-kvm-{device.ssh_port}-{os.getuid()}"
@@ -189,6 +192,10 @@ class KvmBridge:
             return {"meta": parsed, "png": b""}
         if parsed["format"] != 2:
             raise SafetyError(f"Unexpected HD frame format: {parsed['format']}")
+        flip = int(parsed["flip_count"])
+        with self._lock:
+            if self._latest_hd_flip == flip and self._latest_hd_png and self._latest_hd_meta:
+                return {"meta": self._latest_hd_meta, "png": self._latest_hd_png}
         w = int(parsed["width"])
         h = int(parsed["height"])
         pix = parsed["pixels"]
@@ -205,9 +212,13 @@ class KvmBridge:
         png = (
             b"\x89PNG\r\n\x1a\n"
             + _chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-            + _chunk(b"IDAT", zlib.compress(bytes(rows), level=6))
+            + _chunk(b"IDAT", zlib.compress(bytes(rows), level=3))
             + _chunk(b"IEND", b"")
         )
+        with self._lock:
+            self._latest_hd_flip = flip
+            self._latest_hd_png = png
+            self._latest_hd_meta = parsed
         return {"meta": parsed, "png": png}
 
     def stats(self) -> dict:
@@ -274,10 +285,13 @@ class KvmBridge:
     def send_gesture(self, gesture: str, rotation: int = 0) -> dict:
         presets = {
             "home": ((0.50, 0.99), (0.50, 0.45), 14),
+            "app_switcher": ((0.50, 0.99), (0.50, 0.70), 18),
             "control_center": ((0.90, 0.01), (0.90, 0.45), 16),
             "notifications": ((0.15, 0.01), (0.15, 0.58), 16),
             "swipe_left": ((0.78, 0.50), (0.22, 0.50), 14),
             "swipe_right": ((0.22, 0.50), (0.78, 0.50), 14),
+            "scroll_up": ((0.50, 0.75), (0.50, 0.28), 12),
+            "scroll_down": ((0.50, 0.28), (0.50, 0.75), 12),
         }
         if gesture not in presets:
             raise SafetyError(f"Unknown gesture: {gesture!r}")

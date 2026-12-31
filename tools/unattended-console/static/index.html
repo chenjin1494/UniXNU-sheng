@@ -30,6 +30,18 @@
     </div>
   </div>
 
+  <div id="prompt-overlay" class="overlay hidden" aria-modal="true" role="dialog">
+    <form id="prompt-form" class="card confirm-card">
+      <h2 id="prompt-title">输入信息</h2>
+      <p id="prompt-body" class="muted"></p>
+      <input id="prompt-input" type="text" class="full-input" autocomplete="off">
+      <div class="row-gap end">
+        <button id="prompt-cancel" type="button" class="btn">取消</button>
+        <button id="prompt-ok" type="submit" class="btn btn-primary">确定</button>
+      </div>
+    </form>
+  </div>
+
   <div id="toast" class="toast hidden"></div>
 
   <div class="app-shell">
@@ -56,6 +68,7 @@
       <header class="topbar">
         <div class="status-strip">
           <span id="state-badge" class="badge badge-offline">OFFLINE</span>
+          <span id="chip-sse" class="chip chip-sse-wait"><span class="dot"></span>SSE 连接中</span>
           <span id="chip-serial" class="chip">serial: -</span>
           <span id="chip-slot" class="chip">slot: -</span>
           <span id="chip-usbmux" class="chip">usbmux: -</span>
@@ -80,9 +93,13 @@
             <div class="card">
               <div class="card-head">
                 <h2>设备实时状态</h2>
-                <span id="status-ts" class="muted small">-</span>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-quick-health">一键健康巡检</button>
+                  <span id="status-ts" class="muted small">-</span>
+                </div>
               </div>
               <div id="device-detail" class="kv-grid"></div>
+              <div id="health-strip" class="health-strip hidden"></div>
               <div class="usb-list" id="usb-list"></div>
             </div>
             <div class="card">
@@ -130,7 +147,10 @@
           <div class="card">
             <div class="card-head">
               <h2>镜像仓库与 Known-Good 回滚</h2>
-              <button type="button" class="btn btn-sm" id="btn-refresh-images">刷新镜像</button>
+              <div class="row-gap">
+                <input id="image-search" type="search" placeholder="筛选镜像名 / 备注..." style="min-width:180px">
+                <button type="button" class="btn btn-sm" id="btn-refresh-images">刷新镜像</button>
+              </div>
             </div>
             <div id="images-list" class="image-grid"></div>
           </div>
@@ -158,6 +178,8 @@
               <button type="button" class="btn btn-sm btn-primary" id="btn-kvm-start">开始投屏</button>
               <button type="button" class="btn btn-sm" id="btn-kvm-stop">停止</button>
               <button type="button" class="btn btn-sm" id="btn-kvm-once">抓一帧</button>
+              <button type="button" class="btn btn-sm btn-ok" id="btn-kvm-hd">高清截图 (1524×1016)</button>
+              <button type="button" class="btn btn-sm" id="btn-kvm-fullscreen">全屏</button>
               <label class="small muted">方向
                 <select id="kvm-rotation">
                   <option value="0">0° 横屏</option>
@@ -168,6 +190,7 @@
               </label>
               <label class="small muted">目标间隔
                 <select id="kvm-interval">
+                  <option value="120">~8 fps (120ms)</option>
                   <option value="150">~6.6 fps (150ms)</option>
                   <option value="250" selected>~4 fps (250ms)</option>
                   <option value="500">~2 fps (500ms)</option>
@@ -177,8 +200,11 @@
               <label class="check-label"><input type="checkbox" id="kvm-input-enable" checked> 允许点按/拖动</label>
             </div>
             <div id="kvm-error" class="alert-banner hidden"></div>
-            <div class="kvm-stage">
-              <canvas id="kvm-canvas" width="762" height="508"></canvas>
+            <div class="kvm-stage" id="kvm-stage">
+              <div class="kvm-canvas-wrap">
+                <canvas id="kvm-canvas" width="762" height="508"></canvas>
+                <div id="kvm-ripple" class="kvm-ripple hidden"></div>
+              </div>
             </div>
             <div class="kvm-bar">
               <button type="button" class="btn btn-sm" data-kvm-btn="power" data-kvm-ms="420">电源键 (420ms)</button>
@@ -186,14 +212,17 @@
               <button type="button" class="btn btn-sm" data-kvm-btn="volup" data-kvm-ms="120">音量+</button>
               <button type="button" class="btn btn-sm" data-kvm-btn="voldown" data-kvm-ms="120">音量-</button>
               <button type="button" class="btn btn-sm btn-primary" data-kvm-gesture="home">上滑回桌面</button>
-              <button type="button" class="btn btn-sm" data-kvm-gesture="control_center">下拉控制中心</button>
-              <button type="button" class="btn btn-sm" data-kvm-gesture="notifications">下拉通知中心</button>
-              <button type="button" class="btn btn-sm" data-kvm-gesture="swipe_left">左滑翻页</button>
-              <button type="button" class="btn btn-sm" data-kvm-gesture="swipe_right">右滑翻页</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="app_switcher">多任务</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="control_center">控制中心</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="notifications">通知中心</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="swipe_left">左滑</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="swipe_right">右滑</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="scroll_up">上滚</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="scroll_down">下滚</button>
               <button type="button" class="btn btn-sm btn-danger" id="btn-kvm-release-all">释放所有触点</button>
             </div>
             <div class="muted small" style="margin-top:8px">
-              仅在 iPadOS/XNU 在线且刷入包含 Phase 5 内核的镜像后可用；支持 <code>flip_count</code> 静止帧去重（2 s 强制关键帧）与 3 s 无事件自动抬起防粘连。UEFI 阶段请切换至「实时日志」。
+              仅在 iPadOS/XNU 在线时可用；支持 <code>flip_count</code> 静止帧去重、触控滑动队列合并防并发风暴与 3 s 防粘连。快捷键：<code>Space</code> 抓帧 · <code>H</code> 回桌面 · <code>F</code> 全屏 · <code>Esc</code> 释放触点。
             </div>
           </div>
         </section>
@@ -212,10 +241,12 @@
 
             <div class="log-toolbar">
               <input id="log-filter" type="search" placeholder="宿主机过滤关键词（支持高亮 panic/error/scan type/kEvScanDone/NVT_REBUILD_HEAL）">
+              <label class="check-label"><input type="checkbox" id="log-only-err"> 仅看异常/警告</label>
               <label class="check-label"><input type="checkbox" id="log-pause"> 暂停滚动</label>
               <button type="button" class="btn btn-sm" id="btn-uefi-log-start">启动 UEFI 抓包</button>
               <button type="button" class="btn btn-sm" id="btn-uefi-log-stop">停止抓包</button>
               <button type="button" class="btn btn-sm" id="btn-log-refresh">拉取最新</button>
+              <button type="button" class="btn btn-sm" id="btn-log-copy">复制</button>
               <button type="button" class="btn btn-sm" id="btn-log-download">下载当前</button>
               <button type="button" class="btn btn-sm" id="btn-log-clear">清屏</button>
             </div>
@@ -228,6 +259,52 @@
 
         <!-- Tab 3: Diagnostics & Controls -->
         <section id="tab-diag" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <h2>XnuSU 零注入内核隐身与模块控制台</h2>
+              <div class="row-gap">
+                <span id="xnusu-state-chip" class="chip">未拉取</span>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-xnusu-refresh">刷新 XnuSU</button>
+              </div>
+            </div>
+            <div id="xnusu-metrics" class="chip-wrap"></div>
+            <div class="xnusu-grid" style="margin-top:10px">
+              <div class="subpanel">
+                <div class="bold small" style="margin-bottom:6px">硬件伪装 (hw-spoof)</div>
+                <div class="row-gap">
+                  <select id="xnusu-hw-preset" style="min-height:32px;font-size:12px">
+                    <option value="ipad17_3_m5">iPad Pro 13" M5 (本机推荐)</option>
+                    <option value="ipad17_1_m5">iPad Pro 11" M5</option>
+                    <option value="ipad16_5_m4">iPad Pro 13" M4</option>
+                    <option value="ipad16_3_m4">iPad Pro 11" M4</option>
+                    <option value="ipad14_5_m2">iPad Pro 12.9" M2</option>
+                    <option value="ipad14_3_m2">iPad Pro 11" M2</option>
+                    <option value="iphone17_1_a18p">iPhone 16 Pro (A18 Pro)</option>
+                    <option value="iphone17_2_a18p">iPhone 16 Pro Max (A18 Pro)</option>
+                  </select>
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-xnusu-hw-preset">应用预设</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="hw-spoof:clock-on">开时钟同步</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="hw-spoof:clock-off">关时钟同步</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="hw-spoof:reset">重置</button>
+                </div>
+                <pre id="xnusu-hw-out" class="code-box small">点击「刷新 XnuSU」拉取状态</pre>
+              </div>
+              <div class="subpanel">
+                <div class="bold small" style="margin-bottom:6px">Root 隐藏 (root-hide) &amp; 端口隐藏 (port-hide)</div>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-sm btn-primary" data-xnusu="root-hide:mode:all-third-party">全部第三方</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:mode:denylist">DenyList</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:hosts-on">遮蔽 hosts</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:hosts-off">恢复 hosts</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:reset">重置 RH</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="port-hide:sync">同步端口</button>
+                </div>
+                <pre id="xnusu-rh-out" class="code-box small">点击「刷新 XnuSU」拉取状态</pre>
+              </div>
+            </div>
+            <div id="xnusu-modules" class="chip-wrap" style="margin-top:10px"></div>
+          </div>
+
           <div class="grid-2">
             <div class="card">
               <div class="card-head">
@@ -274,6 +351,8 @@
             <div class="card-head">
               <h2>全量内核 sysctl 控制（自动源自 features.toml）</h2>
               <div class="row-gap">
+                <input id="sysctl-search" type="search" placeholder="筛选 sysctl 名称或说明..." style="min-width:200px">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-sysctl-batch">批量读取本组</button>
                 <button type="button" class="btn btn-sm" id="btn-reload-features">重载注册表</button>
               </div>
             </div>

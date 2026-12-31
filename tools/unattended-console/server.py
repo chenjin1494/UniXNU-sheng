@@ -319,6 +319,8 @@ class ConsoleApp:
         repos = [
             ("UniXNU-sheng", SHENG_ROOT),
             ("UniXNU", UNIXNU_ROOT),
+            ("XnuSU", WORKSPACE_ROOT / "XnuSU"),
+            ("iOS-Env-Check", WORKSPACE_ROOT / "iOS-Env-Check"),
             ("ShengNovatekTouch", SHENG_ROOT / "drivers" / "ShengNovatekTouch"),
             ("Ath12kWifi", SHENG_ROOT / "drivers" / "Ath12kWifi"),
             ("QcaBluetooth", SHENG_ROOT / "drivers" / "QcaBluetooth"),
@@ -350,21 +352,31 @@ class ConsoleApp:
                 "set -euo pipefail; unset SDKROOT; "
                 'if ! command -v llvm-objcopy >/dev/null 2>&1 && [ -d /opt/local/libexec/llvm-23/bin ]; then '
                 'export PATH="$PATH:/opt/local/libexec/llvm-23/bin"; fi; '
-                f"export SHENG_RAM_GB=12; ./unixnu kernel -D ../UniXNU-sheng --os {OS_PROFILE} --ipsw {shlex.quote(str(IPSW_PATH))}",
+                "export SHENG_RAM_GB=12 UNIXNU_REUSE_FILESET_REFERENCE=1 JOBS=12; "
+                f"./unixnu kernel -D ../UniXNU-sheng --os {OS_PROFILE} "
+                f"--uefi {shlex.quote(str(UEFI_PATH))} --ipsw {shlex.quote(str(IPSW_PATH))}",
             ]
-            return cmd, UNIXNU_ROOT, f"编译内核 ({OS_PROFILE})"
+            return cmd, UNIXNU_ROOT, f"增量编译内核 ({OS_PROFILE})"
         if build_id == "build-payload-bootimg":
             helper = f"""
 import json, pathlib, shutil, subprocess, sys, hashlib
 out = pathlib.Path({str(VARIANT_DIR)!r})
 unixnu_dir = pathlib.Path({str(UNIXNU_ROOT)!r})
-inputs_file = out / "runtime" / "inputs.json"
+runtime = out / "runtime"
+inputs_file = runtime / "inputs.json"
 if not inputs_file.is_file():
     sys.exit(f"missing {{inputs_file}}")
 inp = json.loads(inputs_file.read_text())["inputs"]
-gpu_addon = inp["gpu_addon"]["path"]
-trust_cache = inp["trust_cache"]["path"]
+# Always prefer clean base gpuaddon.bin & owner-trust.bundle (never feed merged stage artifacts back in).
+clean_gpu = runtime / "gpuaddon.bin"
+clean_trust = runtime / "owner-trust.bundle"
+gpu_addon = str(clean_gpu) if clean_gpu.is_file() else inp["gpu_addon"]["path"]
+trust_cache = str(clean_trust) if clean_trust.is_file() else inp["trust_cache"]["path"]
 data_ramdisk = inp["data_ramdisk"]["path"]
+if "firmware-stage-" in pathlib.Path(gpu_addon).name:
+    sys.exit(f"refusing to reuse already-merged gpu addon: {{gpu_addon}}")
+if "bluetooth-owner-trust" in pathlib.Path(trust_cache).name:
+    sys.exit(f"refusing to reuse already-merged owner-trust: {{trust_cache}}")
 for p in (gpu_addon, trust_cache, data_ramdisk):
     if not pathlib.Path(p).is_file():
         sys.exit(f"missing build input: {{p}}")
@@ -372,7 +384,7 @@ payload_cmd = [
     "./unixnu", "payload", "-D", "../UniXNU-sheng", "--os", {OS_PROFILE!r},
     "--uefi", {str(UEFI_PATH)!r},
     "--ipsw", {str(IPSW_PATH)!r},
-    "--unique-chip-id", "0x1",
+    "--unique-chip-id", "00000001",
     "--gpu-addon", gpu_addon,
     "--owner-trust-cache", trust_cache,
     "--data-ramdisk", data_ramdisk,
@@ -382,6 +394,7 @@ subprocess.run(payload_cmd, cwd=str(unixnu_dir), check=True)
 bootimg_cmd = [
     "./unixnu", "bootimg", "-D", "../UniXNU-sheng", "--os", {OS_PROFILE!r},
     "--uefi", {str(UEFI_PATH)!r},
+    "--ipsw", {str(IPSW_PATH)!r},
 ]
 print("$ " + " ".join(bootimg_cmd), flush=True)
 subprocess.run(bootimg_cmd, cwd=str(unixnu_dir), check=True)
@@ -725,6 +738,19 @@ def make_handler(app: ConsoleApp):
                                     "stderr": dec.stderr.strip(),
                                 },
                             )
+                elif path == "/api/device/quick-health":
+                    self._send_json(HTTPStatus.OK, app.device.read_quick_health())
+                elif path == "/api/xnusu/overview":
+                    self._send_json(HTTPStatus.OK, app.device.read_xnusu_overview())
+                elif path == "/api/sysctl-batch":
+                    group = qs.get("group", ["all"])[0].strip()
+                    reg_items = app.registry.get().get("sysctl", [])
+                    names = [
+                        e["name"]
+                        for e in reg_items
+                        if e.get("type") != "opaque" and (group == "all" or e.get("group") == group)
+                    ]
+                    self._send_json(HTTPStatus.OK, {"ok": True, "group": group, "items": app.device.read_sysctls_batch(names)})
                 elif path.startswith("/api/sysctl/"):
                     name = unquote(path[len("/api/sysctl/"):])
                     entry = app.registry.find_sysctl(name)
@@ -755,10 +781,14 @@ def make_handler(app: ConsoleApp):
                         self._send_json(HTTPStatus.OK, {"ok": False, "no_gop": True, "error": "GOP framebuffer unavailable"})
                     else:
                         png = res["png"]
+                        dl = qs.get("download", ["0"])[0] == "1"
                         self.send_response(HTTPStatus.OK)
                         self.send_header("Content-Type", "image/png")
                         self.send_header("Cache-Control", "no-store")
                         self.send_header("Content-Length", str(len(png)))
+                        if dl:
+                            fname = f"sheng-hd-{time.strftime('%Y%m%d-%H%M%S')}.png"
+                            self.send_header("Content-Disposition", f'attachment; filename="{fname}"')
                         self.send_header("X-Kvm-Flip", str(meta["flip_count"]))
                         self.send_header("X-Kvm-Width", str(meta["width"]))
                         self.send_header("X-Kvm-Height", str(meta["height"]))
@@ -1024,6 +1054,19 @@ def make_handler(app: ConsoleApp):
                     rc, out, err = app.device.ssh_exec(cmd_map[mode], user="root", timeout=10.0)
                     app.jobs.audit("device.reboot_fastboot", ip, {"mode": mode}, rc == 0, f"rc={rc} {out} {err}")
                     self._send_json(HTTPStatus.OK, {"ok": rc == 0, "rc": rc, "stdout": str(out).strip(), "stderr": err.strip()})
+                elif path == "/api/device/quick-health":
+                    self._send_json(HTTPStatus.OK, app.device.read_quick_health())
+                elif path == "/api/xnusu/overview":
+                    self._send_json(HTTPStatus.OK, app.device.read_xnusu_overview())
+                elif path == "/api/sysctl-batch":
+                    group = qs.get("group", ["all"])[0].strip()
+                    reg_items = app.registry.get().get("sysctl", [])
+                    names = [
+                        e["name"]
+                        for e in reg_items
+                        if e.get("type") != "opaque" and (group == "all" or e.get("group") == group)
+                    ]
+                    self._send_json(HTTPStatus.OK, {"ok": True, "group": group, "items": app.device.read_sysctls_batch(names)})
                 elif path.startswith("/api/sysctl/"):
                     name = unquote(path[len("/api/sysctl/"):])
                     entry = app.registry.find_sysctl(name)
@@ -1077,6 +1120,13 @@ def make_handler(app: ConsoleApp):
                     rot = int(body.get("rotation", 0))
                     res = app.kvm.send_gesture(gesture, rot)
                     app.jobs.audit("kvm.gesture", ip, {"gesture": gesture, "rotation": rot}, res["ok"], res.get("stderr", ""))
+                    self._send_json(HTTPStatus.OK, res)
+                elif path == "/api/xnusu/control":
+                    target = str(body.get("target", "")).strip()
+                    action = str(body.get("action", "")).strip()
+                    arg = str(body.get("arg", "")).strip()
+                    res = app.device.run_xnusu_control(target, action, arg)
+                    app.jobs.audit("xnusu.control", ip, {"target": target, "action": action, "arg": arg}, res["ok"], res.get("stdout") or res.get("stderr", ""))
                     self._send_json(HTTPStatus.OK, res)
                 elif path == "/api/shell":
                     raw_cmd = str(body.get("cmd", ""))

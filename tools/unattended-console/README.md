@@ -12,14 +12,14 @@ Zero-dependency control panel (Python 3.14 stdlib + vanilla responsive HTML/CSS/
 
 ## Layout
 
-- `server.py` — HTTP/SSE backend, auth, CSRF/Host/Origin checks, rate limiter, REST API
-- `features.toml` — declarative registry of all 42 sysctls (including 3 root-only Phase 5 KVM sysctls), 11 host tests, 2 build actions, and 7 `unixnu-sh` presets
-- `kvm.py` — host-side KVM bridge (`kern.unixnu_fb_frame` SHFB parser + `zlib`, SSH `ControlMaster`, normalized rotation coordinate mapping, touch/button/gesture injection)
+- `server.py` — HTTP/SSE backend, auth, CSRF/Host/Origin checks, rate limiter, REST API (incl. `/api/xnusu/*`, `/api/sysctl-batch`, `/api/device/quick-health`, `/api/kvm/frame-hd?download=1`), and AGENTS.md-compliant incremental build commands
+- `features.toml` — declarative registry of all 45 sysctls (including 4 root-only KVM sysctls), 17 host tests (incl. `console-unit` & `xnusu-host`), 2 build actions, and 11 `unixnu-sh` presets
+- `kvm.py` — host-side KVM bridge (`kern.unixnu_fb_frame` / `kern.unixnu_fb_frame_hd` SHFB parser + `zlib`, HD PNG flip-count cache, SSH `ControlMaster`, normalized rotation coordinate mapping, touch/button/gesture injection)
 - `safety.py` — hard-coded flashing, sysctl, and shell validators
 - `images.py` — image discovery (`UniXNU/out/sheng/*/*/boot/*.img` + `state/archive/`), archiving, notes, `known-good` pointer
-- `device.py` — 5-state probe (`FASTBOOT`/`UEFI_USB_LOG`/`LINUX_LOG`/`IPADOS_ONLINE`/`OFFLINE`), `usbmux-forward.py`, `root@127.0.0.1:12222` SSH, UEFI CDC-ACM commands, 40×60 touch & Wi-Fi parsers
-- `jobs.py` — global mutation lock, SSE `EventHub`, persistent `uefi-usb-log.py` streamer, `audit.jsonl`
-- `static/` — responsive dark UI (PC sidebar + mobile bottom bar), 40×60 touch heatmap Canvas, SSE log viewer with host-side filtering & highlight
+- `device.py` — low-overhead 5-state probe (`FASTBOOT`/`UEFI_USB_LOG`/`LINUX_LOG`/`IPADOS_ONLINE`/`OFFLINE`, skips redundant `ioreg -l` / `fastboot` when online), shared SSH `ControlMaster`, `usbmux-forward.py`, batch sysctl reader, allow-listed XnuSU control bridge, 40×60 touch & Wi-Fi/XnuSU parsers
+- `jobs.py` — global mutation lock, persistent `state/jobs/index.json` history across restarts, SSE `EventHub`, persistent `uefi-usb-log.py` streamer, `audit.jsonl`
+- `static/` — responsive dark UI (PC sidebar + mobile bottom bar), SSE connection indicator, XnuSU stealth/module control panel, HD KVM screenshot & coalesced pointer queue + touch ripple + fullscreen shortcuts, incremental SSE log rendering, sysctl search & batch read, modal dialogs, 40×60 touch heatmap Canvas
 - `launchd/` — `org.unixnu.console.plist` (`caffeinate -is`) + `install-launchd.sh`
 - `test_console.py` — host-only unit tests
 

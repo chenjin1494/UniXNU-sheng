@@ -25,8 +25,12 @@
     kvmBusy: false,
     kvmDown: false,
     kvmLastMoveTs: 0,
+    kvmTouchInFlight: false,
+    kvmTouchQueue: [],
+    kvmPendingMove: null,
     kvmImageData: null,
     confirmCb: null,
+    promptCb: null,
     testResults: {},
   };
 
@@ -70,6 +74,33 @@
   function closeConfirm() {
     state.confirmCb = null;
     $("confirm-overlay").classList.add("hidden");
+  }
+
+  function showPrompt(title, body, defaultVal, onOk) {
+    $("prompt-title").textContent = title;
+    $("prompt-body").textContent = body || "";
+    const inp = $("prompt-input");
+    inp.value = defaultVal || "";
+    state.promptCb = onOk;
+    $("prompt-overlay").classList.remove("hidden");
+    setTimeout(() => { inp.focus(); inp.select(); }, 30);
+  }
+
+  function closePrompt() {
+    state.promptCb = null;
+    $("prompt-overlay").classList.add("hidden");
+  }
+
+  function fmtDuration(sec) {
+    const s = Math.max(0, Math.floor(Number(sec || 0)));
+    const d = Math.floor(s / 86400);
+    const h = Math.floor((s % 86400) / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const r = s % 60;
+    if (d > 0) return `${d}d ${h}h ${m}m`;
+    if (h > 0) return `${h}h ${m}m ${r}s`;
+    if (m > 0) return `${m}m ${r}s`;
+    return `${r}s`;
   }
 
   async function api(url, opts = {}) {
@@ -246,6 +277,89 @@
     return { nx, ny, rotation: Number($("kvm-rotation").value || 0) };
   }
 
+  function showKvmRipple(nx, ny, visible) {
+    const r = $("kvm-ripple");
+    if (!r) return;
+    if (!visible) {
+      r.classList.add("hidden");
+      return;
+    }
+    r.style.left = `${(nx * 100).toFixed(2)}%`;
+    r.style.top = `${(ny * 100).toFixed(2)}%`;
+    r.classList.remove("hidden");
+  }
+
+  function enqueueKvmTouch(payload) {
+    if (payload.action === "move") {
+      state.kvmPendingMove = payload;
+    } else {
+      if (payload.action === "up" || payload.action === "rel") {
+        state.kvmPendingMove = null;
+      }
+      state.kvmTouchQueue.push(payload);
+    }
+    drainKvmTouchQueue();
+  }
+
+  async function drainKvmTouchQueue() {
+    if (state.kvmTouchInFlight) return;
+    state.kvmTouchInFlight = true;
+    try {
+      while (state.kvmTouchQueue.length > 0 || state.kvmPendingMove !== null) {
+        let next = null;
+        if (state.kvmTouchQueue.length > 0) {
+          // If an up/rel is queued, flush pending move right before up if it was down->move->up
+          if (state.kvmTouchQueue[0].action === "up" && state.kvmPendingMove) {
+            next = state.kvmPendingMove;
+            state.kvmPendingMove = null;
+          } else {
+            next = state.kvmTouchQueue.shift();
+          }
+        } else {
+          next = state.kvmPendingMove;
+          state.kvmPendingMove = null;
+        }
+        try {
+          await api("/api/kvm/touch", { method: "POST", body: next });
+        } catch (err) {
+          if (next.action === "down") toast(err.message, true);
+        }
+      }
+    } finally {
+      state.kvmTouchInFlight = false;
+    }
+  }
+
+  async function captureKvmHd() {
+    const btn = $("btn-kvm-hd");
+    if (btn) btn.disabled = true;
+    try {
+      toast("正在采集 1524×1016 高清截图...");
+      const resp = await fetch("/api/kvm/frame-hd?download=1", { credentials: "same-origin" });
+      if (resp.status === 401) { showLogin(); return; }
+      const ctype = resp.headers.get("content-type") || "";
+      if (ctype.includes("application/json")) {
+        const j = await resp.json();
+        throw new Error(j.error || "HD 截屏失败");
+      }
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `sheng-hd-${new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19)}.png`;
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const w = resp.headers.get("X-Kvm-Width") || "1524";
+      const h = resp.headers.get("X-Kvm-Height") || "1016";
+      toast(`已保存高清截图 ${w}×${h} (${(blob.size / 1024).toFixed(1)} KiB)`);
+    } catch (err) {
+      toast(`高清截图失败: ${err.message}`, true);
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
   function renderStatus(snap) {
     if (!snap || !snap.device) return;
     state.status = snap;
@@ -276,20 +390,140 @@
       ["iPadOS USB", d.ipad_usb ? "1452:4779 已连接" : "未连接"],
       ["SSH 通道", `${d.ssh_user}@127.0.0.1:${d.usbmux.port} (${d.usbmux.port_open ? "开" : "关"})`],
       ["Known-Good", snap.known_good ? snap.known_good.split("/").pop() : "未标记"],
-      ["控制台运行时长", `${snap.uptime_sec}s`],
+      ["控制台运行时长", fmtDuration(snap.uptime_sec)],
     ];
     $("device-detail").innerHTML = kv.map(([k, v]) => `<div class="kv-item"><div class="k">${esc(k)}</div><div class="v">${esc(v)}</div></div>`).join("");
     const usb = d.usb_interesting || [];
     $("usb-list").innerHTML = usb.length
       ? usb.map((u) => `<div class="chip">USB ${esc(u.vid)}:${esc(u.pid)} · ${esc(u.name || "-")} ${u.serial ? `(${esc(u.serial)})` : ""}</div>`).join("")
       : `<div class="muted small">未检测到目标 USB 设备（0x18d1 / 0x1209 / 0x05ac）</div>`;
+
+    // State-aware visual dimming on top quick-bar buttons (still clickable if needed)
+    const isFb = d.state === "FASTBOOT";
+    const isUefi = d.state === "UEFI_USB_LOG";
+    const isOnline = d.state === "IPADOS_ONLINE";
+    $("btn-uefi-ping")?.classList.toggle("btn-dim", !isUefi);
+    $("btn-uefi-fb")?.classList.toggle("btn-dim", !isUefi);
+    $("btn-ipad-fb")?.classList.toggle("btn-dim", !isOnline);
+    $("btn-clear-sdam")?.classList.toggle("btn-dim", !isOnline);
+    $("btn-rollback-kg")?.classList.toggle("btn-dim", !isFb);
+  }
+
+  async function refreshQuickHealth() {
+    const strip = $("health-strip");
+    try {
+      const data = await api("/api/device/quick-health");
+      if (!data.ok) {
+        strip.classList.remove("hidden");
+        strip.innerHTML = `<span class="muted small">设备未在线或读取失败</span>`;
+        return;
+      }
+      const ch = data.charger || {};
+      const wf = data.wifi || {};
+      const xs = data.xnusu || {};
+      const chips = [];
+      const pct = ch.pct || ch.soc || ch.cap;
+      if (pct) chips.push(`电量 ${pct}%`);
+      if (ch.mv) chips.push(`电压 ${ch.mv}mV`);
+      const cur = ch.ma || ch.cur || ch.ibat;
+      if (cur) chips.push(`电流 ${cur}mA`);
+      if (ch.temp) chips.push(`温度 ${ch.temp}`);
+      if (wf.st) chips.push(`Wi-Fi st=${wf.st} nw=${wf.nw_st || "-"} scans=${wf.scans || "-"}`);
+      if (xs.en !== undefined) {
+        chips.push(`XnuSU pre=${xs.pre || 0} safe=${xs.safe || 0}`);
+        chips.push(`ports=${xs.ports || 0}(${xs.phit || 0}) hw=${xs.hw || 0}(${xs.hwhit || 0}) rh=${xs.rh || 0}(p${xs.rphit || 0}/m${xs.rmhit || 0}/ls${xs.rlshit || 0})`);
+      }
+      strip.innerHTML = chips.length
+        ? chips.map((c) => `<span class="chip">${esc(c)}</span>`).join("")
+        : `<span class="muted small">已连通，暂无可解析指标</span>`;
+      strip.classList.remove("hidden");
+      toast("健康巡检完成");
+    } catch (err) {
+      toast(`巡检失败: ${err.message}`, true);
+    }
+  }
+
+  async function refreshXnusu() {
+    try {
+      const data = await api("/api/xnusu/overview");
+      if (!data.ok) {
+        $("xnusu-state-chip").textContent = "不可用";
+        toast(`XnuSU 拉取失败: ${data.error}`, true);
+        return;
+      }
+      const m = (data.diag && data.diag.metrics) || {};
+      $("xnusu-state-chip").textContent = m.en === "1" ? (m.safe === "1" ? "Safe Mode" : "运行中") : "未启用";
+      const keys = ["pre", "safe", "rules", "injects", "ports", "phit", "hprocs", "prhit", "hw", "hwhit", "clktrap", "rh", "rphit", "rmhit", "rlshit"];
+      $("xnusu-metrics").innerHTML = keys
+        .filter((k) => k in m)
+        .map((k) => `<span class="chip">${esc(k)}=${esc(m[k])}</span>`)
+        .join("");
+      $("xnusu-hw-out").textContent = data.hw_raw || "(未读取)";
+      $("xnusu-rh-out").textContent = data.rh_raw || "(未读取)";
+      if (data.hw_metrics && data.hw_metrics.preset) {
+        const sel = $("xnusu-hw-preset");
+        if (sel && [...sel.options].some((o) => o.value === data.hw_metrics.preset)) {
+          sel.value = data.hw_metrics.preset;
+        }
+      }
+      const mods = data.modules || [];
+      $("xnusu-modules").innerHTML = mods.length
+        ? mods.map((mod) => {
+            const on = mod.state === "enabled";
+            return `<span class="chip">${esc(mod.id)} (${esc(mod.version)}) · ${on ? "启用" : "停用"} <button type="button" class="btn btn-sm" style="margin-left:4px;min-height:22px;padding:1px 6px" data-xnusu-mod="${esc(mod.id)}" data-xnusu-mod-act="${on ? "disable" : "enable"}">${on ? "停用" : "启用"}</button></span>`;
+          }).join("")
+        : `<span class="muted small">无已安装模块</span>`;
+      document.querySelectorAll("[data-xnusu-mod]").forEach((btn) => {
+        btn.onclick = () => runXnusuControl("module", btn.dataset.xnusuModAct, btn.dataset.xnusuMod);
+      });
+    } catch (err) {
+      toast(`XnuSU 拉取失败: ${err.message}`, true);
+    }
+  }
+
+  async function runXnusuControl(target, action, arg = "") {
+    try {
+      const res = await api("/api/xnusu/control", { method: "POST", body: { target, action, arg } });
+      toast(res.ok ? `XnuSU ${target}/${action}: ${res.stdout || "OK"}` : `失败: ${res.stderr || res.stdout}`, !res.ok);
+      refreshXnusu();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  }
+
+  function setSseBadge(ok) {
+    const el = $("chip-sse");
+    if (!el) return;
+    el.className = `chip ${ok ? "chip-sse-ok" : "chip-sse-wait"}`;
+    el.innerHTML = `<span class="dot"></span>${ok ? "实时通道" : "SSE 重连中"}`;
+  }
+
+  function appendLogLineIncremental(line) {
+    const q = $("log-filter").value.trim();
+    const onlyErr = $("log-only-err")?.checked;
+    if (q && !line.toLowerCase().includes(q.toLowerCase())) return;
+    if (onlyErr && !HL_ERR.test(line) && !HL_WARN.test(line)) return;
+    const viewer = $("log-viewer");
+    viewer.insertAdjacentHTML("beforeend", highlightLine(line, q));
+    while (viewer.childElementCount > 1000) {
+      viewer.firstElementChild?.remove();
+    }
+    const total = currentLogLines().length;
+    $("log-meta-bar").textContent = `视图: ${state.activeLog} · 实时追加 (总计 ${total} 行)`;
+    if (!$("log-pause").checked) {
+      viewer.scrollTop = viewer.scrollHeight;
+    }
   }
 
   function connectSSE() {
     if (state.es) state.es.close();
+    setSseBadge(false);
     const es = new EventSource("/api/events");
     state.es = es;
+    es.onopen = () => setSseBadge(true);
+    es.onerror = () => setSseBadge(false);
     es.addEventListener("hello", (ev) => {
+      setSseBadge(true);
       const data = JSON.parse(ev.data);
       renderStatus(data.status);
       state.uefiLines = (data.uefi_history || []).map((x) => `[${x.ts || ""}] ${x.line}`);
@@ -299,15 +533,16 @@
     es.addEventListener("status", (ev) => renderStatus(JSON.parse(ev.data)));
     es.addEventListener("uefi_line", (ev) => {
       const x = JSON.parse(ev.data);
-      state.uefiLines.push(`[${x.ts || ""}] ${x.line}`);
+      const ln = `[${x.ts || ""}] ${x.line}`;
+      state.uefiLines.push(ln);
       if (state.uefiLines.length > 2000) state.uefiLines.splice(0, state.uefiLines.length - 2000);
-      if (state.activeTab === "logs" && state.activeLog === "uefi") renderLogs();
+      if (state.activeTab === "logs" && state.activeLog === "uefi") appendLogLineIncremental(ln);
     });
     es.addEventListener("job_line", (ev) => {
       const x = JSON.parse(ev.data);
       state.jobLines.push(x.line);
       if (state.jobLines.length > 2000) state.jobLines.splice(0, state.jobLines.length - 2000);
-      if (state.activeTab === "logs" && state.activeLog === "job") renderLogs();
+      if (state.activeTab === "logs" && state.activeLog === "job") appendLogLineIncremental(x.line);
     });
     es.addEventListener("job_status", (ev) => {
       const m = JSON.parse(ev.data);
@@ -351,8 +586,12 @@
   }
 
   function renderImages() {
-    $("images-list").innerHTML = state.images.length
-      ? state.images.map((img, i) => `
+    const q = ($("image-search")?.value || "").trim().toLowerCase();
+    const indexed = state.images
+      .map((img, i) => ({ img, i }))
+      .filter(({ img }) => !q || img.name.toLowerCase().includes(q) || (img.note || "").toLowerCase().includes(q) || img.kind.toLowerCase().includes(q));
+    $("images-list").innerHTML = indexed.length
+      ? indexed.map(({ img, i }) => `
         <div class="image-card ${img.is_known_good ? "known-good" : ""}">
           <div class="card-head" style="margin-bottom:0">
             <div>
@@ -410,39 +649,39 @@
       };
     });
     document.querySelectorAll("[data-img-kg]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const img = state.images[Number(btn.dataset.imgKg)];
-        const note = prompt("输入 Known-Good 备注（可选）：", img.note || "稳定版本");
-        if (note === null) return;
-        try {
-          await api("/api/images/known-good", { method: "POST", body: { path: img.path, note } });
-          toast("已标记 Known-Good");
-          refreshImages();
-          refreshStatus(false);
-        } catch (err) { toast(err.message, true); }
+        showPrompt("标记 Known-Good 稳定镜像", `目标：${img.name}`, img.note || "稳定版本", async (note) => {
+          try {
+            await api("/api/images/known-good", { method: "POST", body: { path: img.path, note } });
+            toast("已标记 Known-Good");
+            refreshImages();
+            refreshStatus(false);
+          } catch (err) { toast(err.message, true); }
+        });
       };
     });
     document.querySelectorAll("[data-img-archive]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const img = state.images[Number(btn.dataset.imgArchive)];
-        const note = prompt("归档备注（可选）：", img.note || "");
-        if (note === null) return;
-        try {
-          await api("/api/images/archive", { method: "POST", body: { path: img.path, note } });
-          toast("已归档镜像快照");
-          refreshImages();
-        } catch (err) { toast(err.message, true); }
+        showPrompt("归档镜像快照", `目标：${img.name}`, img.note || "", async (note) => {
+          try {
+            await api("/api/images/archive", { method: "POST", body: { path: img.path, note } });
+            toast("已归档镜像快照");
+            refreshImages();
+          } catch (err) { toast(err.message, true); }
+        });
       };
     });
     document.querySelectorAll("[data-img-note]").forEach((btn) => {
-      btn.onclick = async () => {
+      btn.onclick = () => {
         const img = state.images[Number(btn.dataset.imgNote)];
-        const note = prompt("编辑备注：", img.note || "");
-        if (note === null) return;
-        try {
-          await api("/api/images/note", { method: "POST", body: { path: img.path, note } });
-          refreshImages();
-        } catch (err) { toast(err.message, true); }
+        showPrompt("编辑镜像备注", `目标：${img.name}`, img.note || "", async (note) => {
+          try {
+            await api("/api/images/note", { method: "POST", body: { path: img.path, note } });
+            refreshImages();
+          } catch (err) { toast(err.message, true); }
+        });
       };
     });
     document.querySelectorAll("[data-reader-boot]").forEach((btn) => {
@@ -491,8 +730,12 @@
   function renderLogs() {
     const q = $("log-filter").value.trim();
     const qLow = q.toLowerCase();
+    const onlyErr = $("log-only-err")?.checked;
     const lines = currentLogLines();
-    const filtered = qLow ? lines.filter((l) => l.toLowerCase().includes(qLow)) : lines;
+    let filtered = qLow ? lines.filter((l) => l.toLowerCase().includes(qLow)) : lines;
+    if (onlyErr) {
+      filtered = filtered.filter((l) => HL_ERR.test(l) || HL_WARN.test(l));
+    }
     $("log-meta-bar").textContent = `视图: ${state.activeLog} · 显示 ${filtered.length} / ${lines.length} 行`;
     const viewer = $("log-viewer");
     viewer.innerHTML = filtered.slice(-1000).map((l) => highlightLine(l, q)).join("");
@@ -661,7 +904,12 @@
     });
 
     // Sysctl cards
-    const items = f.sysctl.filter((e) => state.sysctlGroup === "all" || e.group === state.sysctlGroup);
+    const sq = ($("sysctl-search")?.value || "").trim().toLowerCase();
+    const items = f.sysctl.filter((e) => {
+      if (state.sysctlGroup !== "all" && e.group !== state.sysctlGroup) return false;
+      if (!sq) return true;
+      return e.name.toLowerCase().includes(sq) || (e.label || "").toLowerCase().includes(sq) || (e.description || "").toLowerCase().includes(sq);
+    });
     $("sysctl-grid").innerHTML = items.map((e) => {
       const ro = e.access !== "rw";
       let writeCtrl = "";
@@ -921,6 +1169,60 @@
         try { await cb(); } catch (err) { toast(err.message, true); }
       }
     };
+    $("prompt-cancel").onclick = closePrompt;
+    $("prompt-form").onsubmit = async (ev) => {
+      ev.preventDefault();
+      const cb = state.promptCb;
+      const val = $("prompt-input").value;
+      closePrompt();
+      if (cb) {
+        try { await cb(val); } catch (err) { toast(err.message, true); }
+      }
+    };
+    window.addEventListener("keydown", (ev) => {
+      if (ev.key === "Escape") {
+        if (!$("confirm-overlay").classList.contains("hidden")) { closeConfirm(); return; }
+        if (!$("prompt-overlay").classList.contains("hidden")) { closePrompt(); return; }
+        if (state.activeTab === "kvm") { $("btn-kvm-release-all")?.click(); return; }
+      }
+      const tag = (ev.target && ev.target.tagName) ? ev.target.tagName.toLowerCase() : "";
+      if (tag === "input" || tag === "textarea" || tag === "select") return;
+      if (state.activeTab === "kvm") {
+        if (ev.code === "Space") { ev.preventDefault(); fetchKvmFrame(true); }
+        else if (ev.key === "h" || ev.key === "H") { api("/api/kvm/gesture", { method: "POST", body: { gesture: "home", rotation: Number($("kvm-rotation").value || 0) } }).catch(() => {}); }
+        else if (ev.key === "f" || ev.key === "F") { $("btn-kvm-fullscreen")?.click(); }
+      }
+    });
+
+    $("btn-quick-health").onclick = refreshQuickHealth;
+    $("image-search").oninput = renderImages;
+    $("btn-xnusu-refresh").onclick = refreshXnusu;
+    $("btn-xnusu-hw-preset").onclick = () => runXnusuControl("hw-spoof", "preset", $("xnusu-hw-preset").value);
+    document.querySelectorAll("[data-xnusu]").forEach((btn) => {
+      btn.onclick = () => {
+        const parts = btn.dataset.xnusu.split(":");
+        runXnusuControl(parts[0], parts[1], parts[2] || "");
+      };
+    });
+    $("sysctl-search").oninput = renderFeaturesUI;
+    $("btn-sysctl-batch").onclick = async () => {
+      const btn = $("btn-sysctl-batch");
+      btn.disabled = true;
+      try {
+        const res = await api(`/api/sysctl-batch?group=${encodeURIComponent(state.sysctlGroup)}`);
+        const items = res.items || {};
+        let okCount = 0;
+        for (const [name, item] of Object.entries(items)) {
+          const outEl = document.querySelector(`[data-sval="${CSS.escape(name)}"]`);
+          if (!outEl) continue;
+          outEl.classList.remove("hidden");
+          if (item.ok) { outEl.textContent = item.value; okCount++; }
+          else { outEl.textContent = `ERR: ${item.error || "failed"}`; }
+        }
+        toast(`批量读取完成：${okCount} / ${Object.keys(items).length} 项成功`);
+      } catch (err) { toast(err.message, true); }
+      finally { btn.disabled = false; }
+    };
 
     document.querySelectorAll("#sidebar-nav .nav-btn, #mobile-nav .bnav-btn").forEach((b) => {
       b.onclick = () => switchTab(b.dataset.tab);
@@ -1004,6 +1306,15 @@
     };
 
     $("log-filter").oninput = renderLogs;
+    $("log-only-err").onchange = renderLogs;
+    $("btn-log-copy").onclick = async () => {
+      try {
+        await navigator.clipboard.writeText(currentLogLines().join("\n"));
+        toast("已复制当前日志到剪贴板");
+      } catch {
+        toast("剪贴板复制失败（请使用下载功能）", true);
+      }
+    };
     $("btn-uefi-log-start").onclick = async () => {
       try { await api("/api/action/uefi-log", { method: "POST", body: { action: "start" } }); toast("已启动 UEFI USB 抓包"); refreshStatus(false); }
       catch (err) { toast(err.message, true); }
@@ -1081,10 +1392,19 @@
     $("btn-kvm-start").onclick = startKvmLoop;
     $("btn-kvm-stop").onclick = () => stopKvmLoop(true);
     $("btn-kvm-once").onclick = () => fetchKvmFrame(true);
+    $("btn-kvm-hd").onclick = captureKvmHd;
+    $("btn-kvm-fullscreen").onclick = () => {
+      const st = $("kvm-stage");
+      if (!document.fullscreenElement) st?.requestFullscreen?.().catch(() => {});
+      else document.exitFullscreen?.().catch(() => {});
+    };
     $("kvm-interval").onchange = () => { if (state.kvmRunning) startKvmLoop(); };
     $("kvm-rotation").onchange = () => { if (state.kvmRunning) fetchKvmFrame(true); };
     $("btn-kvm-release-all").onclick = async () => {
       state.kvmDown = false;
+      state.kvmPendingMove = null;
+      state.kvmTouchQueue = [];
+      showKvmRipple(0, 0, false);
       try {
         const res = await api("/api/kvm/touch", { method: "POST", body: { action: "rel" } });
         toast(res.ok ? "已释放所有远程触点" : `释放失败: ${res.stderr}`, !res.ok);
@@ -1114,7 +1434,8 @@
     const sendUp = () => {
       if (!state.kvmDown) return;
       state.kvmDown = false;
-      api("/api/kvm/touch", { method: "POST", body: { action: "up", id: 1 } }).catch(() => {});
+      showKvmRipple(0, 0, false);
+      enqueueKvmTouch({ action: "up", id: 1 });
     };
     kvmCanvas.onpointerdown = (ev) => {
       if (!$("kvm-input-enable").checked) return;
@@ -1123,15 +1444,17 @@
       state.kvmDown = true;
       state.kvmLastMoveTs = performance.now();
       const c = kvmPointerCoords(ev);
-      api("/api/kvm/touch", { method: "POST", body: { action: "down", id: 1, ...c } }).catch((err) => toast(err.message, true));
+      showKvmRipple(c.nx, c.ny, true);
+      enqueueKvmTouch({ action: "down", id: 1, ...c });
     };
     kvmCanvas.onpointermove = (ev) => {
       if (!state.kvmDown || !$("kvm-input-enable").checked) return;
       const now = performance.now();
-      if (now - state.kvmLastMoveTs < 16) return;
+      if (now - state.kvmLastMoveTs < 24) return;
       state.kvmLastMoveTs = now;
       const c = kvmPointerCoords(ev);
-      api("/api/kvm/touch", { method: "POST", body: { action: "move", id: 1, ...c } }).catch(() => {});
+      showKvmRipple(c.nx, c.ny, true);
+      enqueueKvmTouch({ action: "move", id: 1, ...c });
     };
     kvmCanvas.onpointerup = sendUp;
     kvmCanvas.onpointercancel = sendUp;

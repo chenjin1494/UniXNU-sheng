@@ -2,6 +2,7 @@
 """Device state detection, SSH/usbmux helpers, fastboot wrappers, and telemetry parsers."""
 from __future__ import annotations
 
+import concurrent.futures
 import glob
 import os
 import re
@@ -36,6 +37,8 @@ class DeviceBridge:
         self._last_probe: dict = {}
         self._last_probe_ts = 0.0
         self._fb_meta_cache: dict[str, tuple[str | None, str | None]] = {}
+        self._ssh_mux_ok = True
+        self._ssh_ctrl_tpl = f"/tmp/unixnu-ssh-{{user}}-{self.ssh_port}-{os.getuid()}"
 
     def _run_quick(self, cmd: list[str], timeout: float = 4.0) -> tuple[int, str, str]:
         try:
@@ -90,10 +93,12 @@ class DeviceBridge:
         m = re.search(rf"^{re.escape(name)}:\s*(\S+)", out + "\n" + err, re.M)
         return m.group(1) if m else None
 
-    def find_uefi_modem(self) -> str | None:
+    def find_uefi_modem(self, allow_ioreg: bool = True) -> str | None:
         for path in sorted(glob.glob("/dev/cu.usbmodem*")):
             if "SHENGUEFILOG" in path.upper():
                 return path
+        if not allow_ioreg:
+            return None
         rc, out, _ = self._run_quick(["ioreg", "-r", "-c", "IOUSBHostDevice", "-l", "-w0"], timeout=2.0)
         if rc == 0:
             in_target = False
@@ -352,12 +357,14 @@ class DeviceBridge:
         if not force and self._last_probe and now - self._last_probe_ts < 1.2:
             return self._last_probe
 
-        fb = self.fastboot_devices()
         usb = self._usb_devices()
-        uefi_port = self.find_uefi_modem()
-        linux_port = self.find_linux_log_modem()
         has_ipad_usb = any(d.get("vid") == 1452 and d.get("pid") == 4779 for d in usb)
-        has_uefi_usb = any(d.get("vid") == 0x1209 and d.get("pid") == 0x316E for d in usb) or bool(uefi_port)
+        has_uefi_vid = any(d.get("vid") == 0x1209 and d.get("pid") == 0x316E for d in usb)
+        has_fb_candidate = force or (not has_ipad_usb) or any(d.get("vid") in (0x18D1, 0x2717, 0x05C6) for d in usb)
+        fb = self.fastboot_devices() if has_fb_candidate else []
+        uefi_port = self.find_uefi_modem(allow_ioreg=has_uefi_vid)
+        linux_port = self.find_linux_log_modem()
+        has_uefi_usb = has_uefi_vid or bool(uefi_port)
         usbmux = self.usbmux_status()
 
         serial = fb[0] if fb else None
@@ -413,6 +420,26 @@ class DeviceBridge:
         self._last_probe_ts = now
         return result
 
+    def _build_ssh_cmd(self, target_user: str, remote_cmd: str, use_mux: bool) -> list[str]:
+        cmd = [
+            "ssh",
+            "-o", "BatchMode=yes",
+            "-o", "ConnectTimeout=5",
+            "-o", "ServerAliveInterval=15",
+            "-o", "ServerAliveCountMax=2",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+        ]
+        if use_mux:
+            ctrl = self._ssh_ctrl_tpl.format(user=target_user)
+            cmd += [
+                "-o", "ControlMaster=auto",
+                "-o", f"ControlPath={ctrl}",
+                "-o", "ControlPersist=60",
+            ]
+        cmd += ["-p", str(self.ssh_port), f"{target_user}@{DEFAULT_SSH_HOST}", remote_cmd]
+        return cmd
+
     def ssh_exec(
         self,
         remote_cmd: str,
@@ -426,24 +453,148 @@ class DeviceBridge:
                 f"SSH port {DEFAULT_SSH_HOST}:{self.ssh_port} is not open; start usbmux-forward first"
             )
         target_user = user or self.ssh_user
-        cmd = [
-            "ssh",
-            "-o", "BatchMode=yes",
-            "-o", "ConnectTimeout=5",
-            "-o", "StrictHostKeyChecking=no",
-            "-o", "UserKnownHostsFile=/dev/null",
-            "-p", str(self.ssh_port),
-            f"{target_user}@{DEFAULT_SSH_HOST}",
-            remote_cmd,
-        ]
+        cmd = self._build_ssh_cmd(target_user, remote_cmd, self._ssh_mux_ok)
         try:
             proc = subprocess.run(cmd, capture_output=True, text=not binary, timeout=timeout)
         except subprocess.TimeoutExpired:
             return 124, b"" if binary else "", "SSH command timed out"
+        err = proc.stderr.decode("utf-8", "replace") if binary else proc.stderr
+        if proc.returncode == 255 and self._ssh_mux_ok and "Control" in err:
+            self._ssh_mux_ok = False
+            cmd = self._build_ssh_cmd(target_user, remote_cmd, False)
+            try:
+                proc = subprocess.run(cmd, capture_output=True, text=not binary, timeout=timeout)
+            except subprocess.TimeoutExpired:
+                return 124, b"" if binary else "", "SSH command timed out"
+            err = proc.stderr.decode("utf-8", "replace") if binary else proc.stderr
         if proc.returncode == 255 and allow_fallback_mobile and target_user == "root":
             return self.ssh_exec(remote_cmd, user=FALLBACK_SSH_USER, timeout=timeout, binary=binary, allow_fallback_mobile=False)
-        err = proc.stderr.decode("utf-8", "replace") if binary else proc.stderr
         return proc.returncode, proc.stdout, err
+
+    def read_sysctls_batch(self, names: list[str]) -> dict[str, dict]:
+        """Read multiple text/int sysctls concurrently over the multiplexed SSH ControlMaster."""
+        clean_names: list[str] = []
+        for n in names:
+            if not re.fullmatch(r"(?:kern|hw)\.[a-zA-Z0-9_]+", n):
+                raise SafetyError(f"Invalid sysctl name: {n!r}")
+            clean_names.append(n)
+        if not clean_names:
+            return {}
+        results: dict[str, dict] = {}
+        workers = min(4, len(clean_names))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
+            futs = {pool.submit(self.read_sysctl, n, False): n for n in clean_names}
+            for fut, n in futs.items():
+                try:
+                    results[n] = fut.result()
+                except Exception as exc:
+                    results[n] = {"ok": False, "name": n, "error": str(exc)}
+        return results
+
+    def read_xnusu_overview(self) -> dict:
+        """Read XnuSU kernel diag, module list, hw-spoof status, and root-hide status via simple unixnu-sh commands."""
+        xnusu_bin = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu"
+        cmds = {
+            "diag": "sysctl kern.unixnu_xnusu_diag",
+            "mods": f"{xnusu_bin} module list",
+            "hw": f"{xnusu_bin} hw status",
+            "rh": f"{xnusu_bin} module action root-hide status",
+        }
+        outs: dict[str, tuple[int, str, str]] = {}
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
+            futs = {pool.submit(self.ssh_exec, c, "root", 10.0, False, False): k for k, c in cmds.items()}
+            for fut, k in futs.items():
+                rc, out, err = fut.result()
+                outs[k] = (rc, str(out).strip(), err.strip())
+        diag_rc, diag_raw, diag_err = outs["diag"]
+        if diag_raw.startswith("kern.unixnu_xnusu_diag: "):
+            diag_raw = diag_raw[len("kern.unixnu_xnusu_diag: "):]
+        if diag_rc != 0 and not diag_raw:
+            return {"ok": False, "error": diag_err or f"rc={diag_rc}"}
+        mods_raw = outs["mods"][1]
+        hw_raw = outs["hw"][1]
+        rh_raw = outs["rh"][1]
+        modules: list[dict] = []
+        for line in mods_raw.splitlines():
+            m = re.match(r"^id=(\S+)\s+name=(.+?)\s+version=(\S+)\s+state=(\S+)$", line.strip())
+            if m:
+                modules.append({"id": m.group(1), "name": m.group(2), "version": m.group(3), "state": m.group(4)})
+        return {
+            "ok": True,
+            "diag": parse_xnusu_diag(diag_raw),
+            "modules": modules,
+            "hw_raw": hw_raw,
+            "hw_metrics": parse_kv_tokens(hw_raw),
+            "rh_raw": rh_raw,
+            "rh_metrics": parse_kv_tokens(rh_raw),
+        }
+
+    def run_xnusu_control(self, target: str, action: str, arg: str = "") -> dict:
+        """Execute strictly allow-listed XnuSU control operations (never arbitrary shell)."""
+        xnusu_bin = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu"
+        hw_presets = {
+            "ipad17_3_m5", "ipad17_1_m5", "ipad16_5_m4", "ipad16_3_m4",
+            "ipad14_5_m2", "ipad14_3_m2", "iphone17_1_a18p", "iphone17_2_a18p",
+        }
+        cmd_str = ""
+        if target == "hw-spoof":
+            if action in ("status", "sync", "reset", "toggle"):
+                cmd_str = f"{xnusu_bin} module action hw-spoof {action}"
+            elif action == "clock-on":
+                cmd_str = f"{xnusu_bin} hw set --clock-sync"
+            elif action == "clock-off":
+                cmd_str = f"{xnusu_bin} hw set --no-clock-sync"
+            elif action == "preset":
+                if arg not in hw_presets:
+                    raise SafetyError(f"Unknown hw-spoof preset: {arg!r}")
+                cmd_str = f"{xnusu_bin} module action hw-spoof preset {arg}"
+            else:
+                raise SafetyError(f"Unsupported hw-spoof action: {action!r}")
+        elif target == "root-hide":
+            if action in ("status", "sync", "reset", "toggle"):
+                cmd_str = f"{xnusu_bin} module action root-hide {action}"
+            elif action == "mode":
+                if arg not in ("all-third-party", "denylist"):
+                    raise SafetyError(f"Invalid root-hide mode: {arg!r}")
+                cmd_str = f"{xnusu_bin} module action root-hide mode {arg}"
+            elif action == "hosts-on":
+                cmd_str = f"{xnusu_bin} roothide set --hosts-on"
+            elif action == "hosts-off":
+                cmd_str = f"{xnusu_bin} roothide set --hosts-off"
+            elif action == "strict-proc-on":
+                cmd_str = f"{xnusu_bin} roothide set --strict-proc-on"
+            elif action == "strict-proc-off":
+                cmd_str = f"{xnusu_bin} roothide set --strict-proc-off"
+            else:
+                raise SafetyError(f"Unsupported root-hide action: {action!r}")
+        elif target == "port-hide":
+            if action in ("status", "sync", "reset", "toggle"):
+                cmd_str = f"{xnusu_bin} module action port-hide {action}"
+            else:
+                raise SafetyError(f"Unsupported port-hide action: {action!r}")
+        elif target == "module":
+            if action not in ("enable", "disable"):
+                raise SafetyError(f"Unsupported module action: {action!r}")
+            if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,31}", arg):
+                raise SafetyError(f"Invalid module id: {arg!r}")
+            cmd_str = f"{xnusu_bin} module {action} {arg}"
+        else:
+            raise SafetyError(f"Unknown XnuSU control target: {target!r}")
+        rc, out, err = self.ssh_exec(cmd_str, user="root", timeout=12.0)
+        return {"ok": rc == 0, "rc": rc, "cmd": cmd_str, "stdout": str(out).strip(), "stderr": err.strip()}
+
+    def read_quick_health(self) -> dict:
+        """Fetch compact battery/charger, Wi-Fi, and XnuSU summary in one SSH round-trip."""
+        batch = self.read_sysctls_batch(["kern.unixnu_charger_diag", "kern.unixnu_wifi_diag", "kern.unixnu_xnusu_diag"])
+        ch_raw = batch.get("kern.unixnu_charger_diag", {}).get("value", "") if batch.get("kern.unixnu_charger_diag", {}).get("ok") else ""
+        wf_raw = batch.get("kern.unixnu_wifi_diag", {}).get("value", "") if batch.get("kern.unixnu_wifi_diag", {}).get("ok") else ""
+        xs_raw = batch.get("kern.unixnu_xnusu_diag", {}).get("value", "") if batch.get("kern.unixnu_xnusu_diag", {}).get("ok") else ""
+        return {
+            "ok": bool(ch_raw or wf_raw or xs_raw),
+            "charger": parse_kv_tokens(ch_raw),
+            "wifi": parse_wifi_diag(wf_raw)["metrics"] if wf_raw else {},
+            "xnusu": parse_xnusu_diag(xs_raw)["metrics"] if xs_raw else {},
+        }
 
     def read_sysctl(self, name: str, binary: bool = False) -> dict:
         if not re.fullmatch(r"(?:kern|hw)\.[a-zA-Z0-9_]+", name):
@@ -576,3 +727,25 @@ def parse_wifi_diag(text: str) -> dict:
                 k, v = tok.split("=", 1)
                 metrics[k] = v
     return {"metrics": metrics, "notes": notes, "raw": text}
+
+
+def parse_kv_tokens(text: str) -> dict[str, str]:
+    metrics: dict[str, str] = {}
+    for line in text.splitlines():
+        for tok in line.strip().split():
+            if "=" in tok:
+                k, v = tok.split("=", 1)
+                k = k.strip(".,:;()[]")
+                if k and k not in metrics:
+                    metrics[k] = v.strip(",;")
+    return metrics
+
+
+def parse_xnusu_diag(text: str) -> dict:
+    first = text.splitlines()[0] if text else ""
+    metrics: dict[str, str] = {}
+    for tok in first.split():
+        if "=" in tok:
+            k, v = tok.split("=", 1)
+            metrics[k] = v
+    return {"metrics": metrics, "first_line": first, "raw": text}

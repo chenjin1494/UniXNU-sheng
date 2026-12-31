@@ -2807,3 +2807,37 @@ static int unixnu_input_button_sysctl SYSCTL_HANDLER_ARGS {
 static const char d_input_button[] BDE_DC = "Root-only synthetic button press (power=2, vol+=4, vol-=8)";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_input_button, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
             unixnu_input_button_sysctl, "A", d_input_button);
+
+// Read-only camera & pure-kernel Virtual UVC 1.1 status (QcomCameraDarwin + ShengVirtualUvc).
+// Read with `sysctl -n kern.unixnu_cam_diag`.
+extern volatile int32_t native_camera_stats[16] __attribute__((weak_import));
+extern size_t sheng_uvc_report(char *dst, size_t cap) __attribute__((weak_import));
+static int unixnu_cam_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_camera_stats && !&sheng_uvc_report) return ENOENT;
+  char text[512];
+  size_t len = 0;
+  if (&native_camera_stats) {
+    const int n = snprintf(
+        text, sizeof text,
+        "cam: st=%d rpmh=0x%x smmu_cb=%d cci0=0x%x "
+        "rear=%d(id=0x%x err=%d frames=%d isr=%d) "
+        "front=%d(id=0x%x err=%d frames=%d isr=%d) "
+        "depth=%d(id=0x%x)\n",
+        (int)native_camera_stats[0], (unsigned)native_camera_stats[1],
+        (int)native_camera_stats[14], (unsigned)native_camera_stats[15],
+        (int)native_camera_stats[2], (unsigned)native_camera_stats[3],
+        (int)native_camera_stats[4], (int)native_camera_stats[10], (int)native_camera_stats[12],
+        (int)native_camera_stats[5], (unsigned)native_camera_stats[6],
+        (int)native_camera_stats[7], (int)native_camera_stats[11], (int)native_camera_stats[13],
+        (int)native_camera_stats[8], (unsigned)native_camera_stats[9]);
+    if (n > 0) len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1u;
+  }
+  if (&sheng_uvc_report && len + 1u < sizeof text) {
+    len += sheng_uvc_report(text + len, sizeof text - len);
+  }
+  return SYSCTL_OUT(req, text, len);
+}
+static const char d_cam_diag[] BDE_DC = "SM8550 QcomCamera and pure-kernel Virtual UVC 1.1 status";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cam_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_cam_diag, "A", d_cam_diag);

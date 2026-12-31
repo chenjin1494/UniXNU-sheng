@@ -150,6 +150,30 @@ class TestTelemetryParsers(unittest.TestCase):
         self.assertEqual(parsed["metrics"]["bss5g"], "2")
         self.assertEqual(parsed["notes"], ["scan type 3 held (0 fresh)"])
 
+    def test_xnusu_diag_parser_and_control_gate(self) -> None:
+        sample = "en=1 pre=1 safe=0 rules=3 ports=14 hprocs=12 phit=54 hw=1 hwhit=504 clktrap=671118 rh=1 rphit=1261 rmhit=474 rlshit=341\n"
+        parsed = device.parse_xnusu_diag(sample)
+        self.assertEqual(parsed["metrics"]["rh"], "1")
+        self.assertEqual(parsed["metrics"]["rphit"], "1261")
+        self.assertEqual(parsed["metrics"]["hprocs"], "12")
+
+        bridge = device.DeviceBridge(HERE.parents[2])
+        with mock.patch.object(bridge, "ssh_exec", return_value=(0, "ok", "")) as mock_ssh:
+            res = bridge.run_xnusu_control("root-hide", "mode", "denylist")
+            self.assertTrue(res["ok"])
+            self.assertIn("module action root-hide mode denylist", mock_ssh.call_args[0][0])
+            res2 = bridge.run_xnusu_control("hw-spoof", "preset", "ipad17_3_m5")
+            self.assertTrue(res2["ok"])
+        for bad in (
+            ("hw-spoof", "preset", "bad;rm -rf /"),
+            ("root-hide", "mode", "evil"),
+            ("module", "enable", "../bad"),
+            ("shell", "exec", "id"),
+        ):
+            with self.subTest(bad=bad):
+                with self.assertRaises(safety.SafetyError):
+                    bridge.run_xnusu_control(*bad)
+
 
 class TestHttpAuthAndMockedStatus(unittest.TestCase):
     def setUp(self) -> None:
@@ -186,7 +210,10 @@ class TestHttpAuthAndMockedStatus(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, r.read().decode("utf-8")
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8")
+            try:
+                return e.code, e.read().decode("utf-8")
+            finally:
+                e.close()
 
     def _post(self, path: str, payload: dict, headers: dict[str, str] | None = None) -> tuple[int, str]:
         hdrs = {"Content-Type": "application/json", **(headers or {})}
@@ -200,7 +227,10 @@ class TestHttpAuthAndMockedStatus(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=5) as r:
                 return r.status, r.read().decode("utf-8")
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode("utf-8")
+            try:
+                return e.code, e.read().decode("utf-8")
+            finally:
+                e.close()
 
     def test_auth_and_endpoints(self) -> None:
         code, body = self._get("/")
@@ -218,7 +248,20 @@ class TestHttpAuthAndMockedStatus(unittest.TestCase):
 
         code, body = self._get("/api/features", {"Authorization": f"Bearer {self.token}"})
         self.assertEqual(code, 200)
-        self.assertEqual(len(json.loads(body)["sysctl"]), 44)
+        feats = json.loads(body)
+        expected_sysctls = len(self.app.registry.get().get("sysctl", []))
+        self.assertGreaterEqual(expected_sysctls, 45)
+        self.assertEqual(len(feats["sysctl"]), expected_sysctls)
+
+        code, _ = self._post("/api/xnusu/control", {"target": "hw-spoof", "action": "status"})
+        self.assertEqual(code, 401)
+
+        code, _ = self._post(
+            "/api/xnusu/control",
+            {"target": "hw-spoof", "action": "preset", "arg": "evil;id"},
+            {"Authorization": f"Bearer {self.token}"},
+        )
+        self.assertEqual(code, 400)
 
         code, _ = self._get("/api/kvm/stats")
         self.assertEqual(code, 401)
@@ -298,6 +341,40 @@ class TestJobsDeadlockRegression(unittest.TestCase):
             self.assertEqual(st1["pid"], st2["pid"])
             st3 = jm.stop_uefi_log()
             self.assertFalse(st3["running"])
+
+    def test_jobs_persist_across_restart_and_mark_interrupted(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            jm1 = jobs.JobManager(Path(tmp), jobs.EventHub())
+            meta = jm1.start_job("test", "quick echo", [sys.executable, "-c", "print('hi')"], Path(tmp))
+            for _ in range(50):
+                if jm1.active_job() is None:
+                    break
+                import time as _t
+                _t.sleep(0.05)
+            # Simulate an interrupted running entry written before crash
+            idx_path = Path(tmp) / "jobs" / "index.json"
+            items = json.loads(idx_path.read_text(encoding="utf-8"))
+            items.append({"id": "crashed-job", "kind": "build", "title": "crashed", "status": "running", "started_epoch": 1.0, "started_at": "2026-12-31 00:00:00"})
+            idx_path.write_text(json.dumps(items), encoding="utf-8")
+
+            jm2 = jobs.JobManager(Path(tmp), jobs.EventHub())
+            listed = {j["id"]: j for j in jm2.list_jobs()}
+            self.assertIn(meta["id"], listed)
+            self.assertEqual(listed[meta["id"]]["status"], "succeeded")
+            self.assertEqual(listed["crashed-job"]["status"], "interrupted")
+
+    def test_build_commands_enforce_incremental_and_clean_base_rules(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            app = server.ConsoleApp("127.0.0.1", 0, "c" * 64, Path(tmp))
+            kcmd, _, _ = app.build_command_for("build-kernel")
+            kstr = " ".join(kcmd)
+            self.assertIn("UNIXNU_REUSE_FILESET_REFERENCE=1", kstr)
+            self.assertIn("--uefi", kstr)
+            pcmd, _, _ = app.build_command_for("build-payload-bootimg")
+            pstr = " ".join(pcmd)
+            self.assertIn("00000001", pstr)
+            self.assertIn("firmware-stage-", pstr)
+            self.assertIn("bluetooth-owner-trust", pstr)
 
 
 def _load_usbmux_module():

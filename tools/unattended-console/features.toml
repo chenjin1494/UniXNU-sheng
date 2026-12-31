@@ -445,6 +445,15 @@ type = "string"
 porting_area = "audio"
 description = "Read-only audio DSP, amplifier, PCM peak and NativeIOA2 playback telemetry"
 
+[[sysctl]]
+name = "kern.unixnu_cam_diag"
+group = "system"
+label = "相机与虚拟 UVC 状态"
+access = "rd"
+type = "string"
+porting_area = "camera"
+description = "SM8550 QcomCamera and pure-kernel Virtual UVC 1.1 status"
+
 # ---- Kernel KVM (Phase 5, Root-Only) ----
 
 [[sysctl]]
@@ -580,6 +589,18 @@ label = "porting.toml 语法校验"
 cmd = ["python3", "-c", "import tomllib, pathlib; d = tomllib.loads(pathlib.Path('porting.toml').read_text()); print('OK areas:', len(d['area']))"]
 script = "porting.toml"
 
+[[test]]
+id = "console-unit"
+label = "无人值守控制台宿主机单测"
+cmd = ["python3", "tools/unattended-console/test_console.py"]
+script = "tools/unattended-console/test_console.py"
+
+[[test]]
+id = "xnusu-host"
+label = "XnuSU 核心单测 / 契约与 E2E"
+cmd = ["python3", "../XnuSU/scripts/build.py"]
+script = "../XnuSU/scripts/build.py"
+
 # ---- Build & Pack Actions ----
 
 [[build]]
@@ -634,3 +655,23 @@ confirm = true
 id = "reboot-fastboot-clear"
 label = "清除 SDAM Bootloader 标志"
 cmd = "/usr/libexec/reboot-fastboot --clear"
+
+[[shell_preset]]
+id = "xnusu-diag"
+label = "XnuSU 内核遥测"
+cmd = "sysctl -n kern.unixnu_xnusu_diag"
+
+[[shell_preset]]
+id = "xnusu-mod-list"
+label = "XnuSU 已安装模块"
+cmd = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu module list"
+
+[[shell_preset]]
+id = "xnusu-hw-status"
+label = "XnuSU 硬件伪装状态"
+cmd = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu hw status"
+
+[[shell_preset]]
+id = "xnusu-rh-status"
+label = "XnuSU Root 隐藏状态"
+cmd = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu module action root-hide status"
