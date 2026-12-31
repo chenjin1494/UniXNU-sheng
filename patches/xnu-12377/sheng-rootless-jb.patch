@@ -1,0 +1,659 @@
+# Stealth rootless jailbreak hooks for iPadOS (xnu-12377 / 24C101).
+# Physical root: /private/var/db/.sysdata.9c4e7a2b (short alias: /var/db/.sysdata.9c4e7a2b); no /var/jb on disk.
+# Gated strictly by boot-arg jb=1 (default 0); independent of appsync=1.
+# All hooks are #if !XNU_TARGET_OS_OSX so macOS builds remain completely untouched.
+
+--- a/bsd/kern/appsync_trust.inc
++++ b/bsd/kern/appsync_trust.inc
+@@ -28,16 +28,66 @@
+ 	return false;
+ }
+ 
+-/* True when appsync is enabled and path is a user application .app under /var.
+- * Used to keep such apps from being treated as platform binaries: they are
+- * trust-cached only so their ad-hoc signature validates, exactly as a real
+- * third-party app would run. */
++/* True when path is under the stealth rootless jailbreak prefix (/private/var/db/.sysdata.9c4e7a2b/) or hidden JB apps dir (/private/var/containers/Bundle/Application/.sysdata-apps/). */
++static bool
++appsync_jb_code_path(const char *path)
++{
++#if XNU_TARGET_OS_OSX
++	(void)path;
++	return false;
++#else
++	if (path == NULL) {
++		return false;
++	}
++	const char *part;
++	if (strncmp(path, "/private/var/db/.sysdata.9c4e7a2b/", 34) == 0) {
++		part = path + 34;
++	} else if (strncmp(path, "/var/db/.sysdata.9c4e7a2b/", 26) == 0) {
++		part = path + 26;
++	} else if (strncmp(path, "/private/var/containers/Bundle/Application/.sysdata-apps/", 57) == 0) {
++		part = path + 57;
++	} else if (strncmp(path, "/var/containers/Bundle/Application/.sysdata-apps/", 49) == 0) {
++		part = path + 49;
++	} else {
++		return false;
++	}
++	size_t plen = strlen(part);
++	if (plen == 0 || strnstr(part, "/../", plen) || strnstr(part, "/./", plen) ||
++	    (plen >= 3 && strcmp(part + plen - 3, "/..") == 0) ||
++	    (plen >= 2 && strcmp(part + plen - 2, "/.") == 0)) {
++		return false;
++	}
++	return true;
++#endif
++}
++
++static bool
++unixnu_jb_trust_enabled(void)
++{
++#if XNU_TARGET_OS_OSX
++	return false;
++#else
++	static int cached = -1;
++	int v = __atomic_load_n(&cached, __ATOMIC_RELAXED);
++	if (v < 0) {
++		uint32_t jb = 0;
++		PE_parse_boot_argn("jb", &jb, sizeof(jb));
++		v = (jb == 1) ? 1 : 0;
++		__atomic_store_n(&cached, v, __ATOMIC_RELAXED);
++	}
++	return v != 0;
++#endif
++}
++
++/* True when appsync is enabled and path is a third-party .app under /var
++ * (excluding the stealth rootless jailbreak prefix, which keeps
++ * platform_binary=TRUE for rootless app/tool entitlements). */
+ bool
+ appsync_is_user_code(const char *path)
+ {
+ 	uint32_t enabled = 0;
+ 	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
+-	return enabled == 1 && appsync_user_code_path(path);
++	return enabled == 1 && appsync_user_code_path(path) && !appsync_jb_code_path(path);
+ }
+ 
+ kern_return_t
+@@ -45,7 +95,9 @@
+ {
+ 	uint32_t enabled = 0;
+ 	PE_parse_boot_argn("appsync", &enabled, sizeof(enabled));
+-	if (enabled != 1 || !appsync_user_code_path(path)) {
++	bool is_appsync = (enabled == 1) && appsync_user_code_path(path);
++	bool is_jb = unixnu_jb_trust_enabled() && appsync_jb_code_path(path);
++	if (!is_appsync && !is_jb) {
+ 		return KERN_SUCCESS;
+ 	}
+ #if CONFIG_SPTM || PMAP_CS_PPL_MONITOR
+--- a/bsd/kern/ubc_subr.c
++++ b/bsd/kern/ubc_subr.c
+@@ -4841,9 +4841,12 @@
+ 	/* Register installed or staged user code before AMFI queries the cache.
+ 	 * cs_blob_init_validated has checked the signature structure and computed
+ 	 * this CDHash. VM still verifies executable page hashes when they fault. */
+-	uint32_t appsync_enabled = 0;
++	uint32_t appsync_enabled = 0, jb_enabled = 0;
+ 	PE_parse_boot_argn("appsync", &appsync_enabled, sizeof(appsync_enabled));
+-	if (appsync_enabled == 1) {
++#if !XNU_TARGET_OS_OSX
++	PE_parse_boot_argn("jb", &jb_enabled, sizeof(jb_enabled));
++#endif
++	if (appsync_enabled == 1 || jb_enabled == 1) {
+ 		int path_length = MAXPATHLEN;
+ 		char *path = kalloc_data(MAXPATHLEN, Z_WAITOK);
+ 		if (!path) { error = ENOMEM; goto out; }
+--- a/bsd/kern/kern_exec.c
++++ b/bsd/kern/kern_exec.c
+@@ -7165,26 +7165,90 @@
+ 			if (enabled != 0) {
+ 				want_insert = fairplay_insert;
+ 			}
+ 		}
++		const char *jb_tweak_path = NULL;
++		{
++			static const char kJbBootArg[] __attribute__((section("__DATA_CONST,__const"))) = "jb";
++			static const char kJbTweakLoader[] __attribute__((section("__DATA_CONST,__const"))) =
++			    "/private/var/db/.sysdata.9c4e7a2b/usr/lib/UniXNUTweakLoader.dylib";
++			static const char kJbSafeMode[] __attribute__((section("__DATA_CONST,__const"))) =
++			    "/private/var/db/.sysdata.9c4e7a2b/.safe_mode";
++			static int unixnu_jb_inject_en = -1;
++			int jb_en = __atomic_load_n(&unixnu_jb_inject_en, __ATOMIC_RELAXED);
++			if (jb_en < 0) {
++				uint32_t v = 0;
++				PE_parse_boot_argn(kJbBootArg, &v, sizeof(v));
++				jb_en = (v == 1) ? 1 : 0;
++				__atomic_store_n(&unixnu_jb_inject_en, jb_en, __ATOMIC_RELAXED);
++			}
++			if (jb_en != 0 && base != NULL && base[0] != '\0') {
++				bool allow_jb = (strcmp(base, "SpringBoard") == 0) ||
++				    strncmp(exec_path, "/Applications/", 14) == 0 ||
++				    strncmp(exec_path, "/var/containers/Bundle/Application/", 35) == 0 ||
++				    strncmp(exec_path, "/private/var/containers/Bundle/Application/", 43) == 0 ||
++				    strncmp(exec_path, "/private/var/db/.sysdata.9c4e7a2b/Applications/", 47) == 0 ||
++				    strncmp(exec_path, "/var/db/.sysdata.9c4e7a2b/Applications/", 39) == 0;
++				if (allow_jb && strcmp(base, "giveMeRoot") == 0) {
++					allow_jb = false;
++				}
++				if (allow_jb) {
++					vnode_t smvp = NULLVP;
++					if (vnode_lookup(kJbSafeMode, 0, &smvp, imgp->ip_vfs_context) == 0) {
++						vnode_put(smvp);
++					} else {
++						vnode_t tlsvp = NULLVP;
++						if (vnode_lookup(kJbTweakLoader, 0, &tlsvp, imgp->ip_vfs_context) == 0) {
++							bool tl_reg = vnode_isreg(tlsvp);
++							vnode_put(tlsvp);
++							if (tl_reg) {
++								jb_tweak_path = kJbTweakLoader;
++							}
++						}
++					}
++				}
++			}
++		}
+ #endif /* XNU_TARGET_OS_OSX */
+-		if (want_insert != NULL) {
++#if XNU_TARGET_OS_OSX
++		const char *jb_tweak_path = NULL;
++#endif
++		if (want_insert != NULL || jb_tweak_path != NULL) {
+ 			const size_t key_len = sizeof("DYLD_INSERT_LIBRARIES=") - 1;
+ 			bool has_insert = false;
+ 			for (const char *cur = imgp->ip_endargv; cur < imgp->ip_strendp;) {
+ 				size_t slen = strlen(cur);
+-				if (strncmp(cur, want_insert, key_len) == 0) {
++				if (strncmp(cur, "DYLD_INSERT_LIBRARIES=", key_len) == 0) {
+ 					has_insert = true;
+ 					break;
+ 				}
+ 				cur += slen + 1;
+ 			}
+-			vnode_t dvp = NULLVP;
+-			if (!has_insert &&
+-			    vnode_lookup(want_insert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
+-				bool is_reg = vnode_isreg(dvp);
+-				vnode_put(dvp);
+-				if (is_reg) {
+-					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(want_insert), UIO_SYSSPACE, TRUE);
++			if (!has_insert) {
++				bool orig_ok = false;
++				if (want_insert != NULL) {
++					vnode_t dvp = NULLVP;
++					if (vnode_lookup(want_insert + key_len, 0, &dvp, imgp->ip_vfs_context) == 0) {
++						orig_ok = vnode_isreg(dvp);
++						vnode_put(dvp);
++					}
++				}
++				char combined_insert[256];
++				const char *final_insert = NULL;
++				if (orig_ok && jb_tweak_path != NULL) {
++					int n = snprintf(combined_insert, sizeof(combined_insert),
++					    "%s:%s", want_insert, jb_tweak_path);
++					final_insert = (n > 0 && (size_t)n < sizeof(combined_insert)) ? combined_insert : want_insert;
++				} else if (orig_ok) {
++					final_insert = want_insert;
++				} else if (jb_tweak_path != NULL) {
++					int n = snprintf(combined_insert, sizeof(combined_insert),
++					    "DYLD_INSERT_LIBRARIES=%s", jb_tweak_path);
++					if (n > 0 && (size_t)n < sizeof(combined_insert)) {
++						final_insert = combined_insert;
++					}
++				}
++				if (final_insert != NULL) {
++					error = exec_add_user_string(imgp, CAST_USER_ADDR_T(final_insert), UIO_SYSSPACE, TRUE);
+ 					if (error) {
+ 						goto bad;
+ 					}
+@@ -7748,9 +7812,41 @@
+ 	imgp->ip_arch_size = (user_size_t)vap->va_data_size;
+ #endif
+ 
+-	/* Disable setuid-ness for traced programs or if MNT_NOSUID */
+-	if ((vp->v_mount->mnt_flag & MNT_NOSUID) || (p->p_lflag & P_LTRACED)) {
++	/* Disable setuid-ness for traced programs or if MNT_NOSUID
++	 * (permit stealth rootless JB prefix /private/var/db/.sysdata.9c4e7a2b/ when jb=1). */
++	if (p->p_lflag & P_LTRACED) {
+ 		vap->va_mode &= ~(VSUID | VSGID);
++	} else if (vp->v_mount->mnt_flag & MNT_NOSUID) {
++		bool allow_jb_suid = false;
++#if !XNU_TARGET_OS_OSX
++		if (vap->va_mode & (VSUID | VSGID)) {
++			static int unixnu_jb_suid_en = -1;
++			int jb_en = __atomic_load_n(&unixnu_jb_suid_en, __ATOMIC_RELAXED);
++			if (jb_en < 0) {
++				uint32_t v = 0;
++				PE_parse_boot_argn("jb", &v, sizeof(v));
++				jb_en = (v == 1) ? 1 : 0;
++				__atomic_store_n(&unixnu_jb_suid_en, jb_en, __ATOMIC_RELAXED);
++			}
++			if (jb_en != 0) {
++				char *jb_path = kalloc_data(MAXPATHLEN, Z_WAITOK);
++				if (jb_path != NULL) {
++					int jb_len = MAXPATHLEN;
++					if (vn_getpath(vp, jb_path, &jb_len) == 0 &&
++					    strnstr(jb_path, "/../", strlen(jb_path)) == NULL &&
++					    strnstr(jb_path, "/./", strlen(jb_path)) == NULL &&
++					    (strncmp(jb_path, "/private/var/db/.sysdata.9c4e7a2b/", 34) == 0 ||
++					     strncmp(jb_path, "/var/db/.sysdata.9c4e7a2b/", 26) == 0)) {
++						allow_jb_suid = true;
++					}
++					kfree_data(jb_path, MAXPATHLEN);
++				}
++			}
++		}
++#endif /* !XNU_TARGET_OS_OSX */
++		if (!allow_jb_suid) {
++			vap->va_mode &= ~(VSUID | VSGID);
++		}
+ 	}
+ 
+ 	/*
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1689,9 +1689,24 @@
+ 		static int ios_fairplay_amfi_enabled = -1;
+ 		struct cs_blob *blob = csproc_get_blob(p);
+ 		const char *csid = blob != NULL ? csblob_get_identity(blob) : NULL;
+-		if (blob != NULL && csblob_get_platform_binary(blob) && csid != NULL) {
++		if (blob != NULL) {
+ 			bool allow = false;
++			/* UniXNU rootless JB: permit dyld library insertion when jb=1 */
++			{
++				static int unixnu_jb_amfi_en = -1;
++				int jb_amfi = __atomic_load_n(&unixnu_jb_amfi_en, __ATOMIC_RELAXED);
++				if (jb_amfi < 0) {
++					uint32_t jb_v = 0;
++					PE_parse_boot_argn("jb", &jb_v, sizeof(jb_v));
++					jb_amfi = (jb_v == 1) ? 1 : 0;
++					__atomic_store_n(&unixnu_jb_amfi_en, jb_amfi, __ATOMIC_RELAXED);
++				}
++				if (jb_amfi != 0) {
++					allow = true;
++				}
++			}
++			if (!allow && csblob_get_platform_binary(blob) && csid != NULL) {
+ 			for (size_t i = 0; i < sizeof(kIosAuthCsids) / sizeof(kIosAuthCsids[0]); i++) {
+ 				if (strcmp(csid, kIosAuthCsids[i]) != 0) {
+ 					continue;
+ 				}
+@@ -1722,6 +1737,7 @@
+ 					allow = (enabled != 0);
+ 					break;
+ 				}
+ 			}
++			}
+ #endif /* XNU_TARGET_OS_OSX */
+ 			if (allow) {
+--- a/security/mac_file.c
++++ b/security/mac_file.c
+@@ -48,4 +48,51 @@
+ #include <security/mac_internal.h>
++#if !XNU_TARGET_OS_OSX
++#include <kern/kalloc.h>
++#include <pexpert/pexpert.h>
++#include <sys/kauth.h>
++
++static bool
++unixnu_jb_mmap_enabled(void)
++{
++	static int en = -1;
++	int v = __atomic_load_n(&en, __ATOMIC_RELAXED);
++	if (v < 0) {
++		uint32_t jb_v = 0;
++		PE_parse_boot_argn("jb", &jb_v, sizeof(jb_v));
++		v = (jb_v == 1) ? 1 : 0;
++		__atomic_store_n(&en, v, __ATOMIC_RELAXED);
++	}
++	return v != 0;
++}
++
++static bool
++unixnu_jb_fg_is_jb(struct fileglob *fg)
++{
++	if (!fg || FILEGLOB_DTYPE(fg) != DTYPE_VNODE || !unixnu_jb_mmap_enabled()) {
++		return false;
++	}
++	struct vnode *vp = (struct vnode *)fg_get_data(fg);
++	if (!vp || vnode_getwithref(vp) != 0) {
++		return false;
++	}
++	bool ok = false;
++	char *path = kalloc_data(MAXPATHLEN, Z_NOWAIT);
++	if (path != NULL) {
++		int len = MAXPATHLEN;
++		if (vn_getpath(vp, path, &len) == 0 &&
++		    strnstr(path, "/../", strlen(path)) == NULL &&
++		    strnstr(path, "/./", strlen(path)) == NULL) {
++			ok = strncmp(path, "/private/var/db/.sysdata.9c4e7a2b/", 34) == 0 ||
++			     strcmp(path, "/private/var/db/.sysdata.9c4e7a2b") == 0 ||
++			     strncmp(path, "/var/db/.sysdata.9c4e7a2b/", 26) == 0 ||
++			     strcmp(path, "/var/db/.sysdata.9c4e7a2b") == 0;
++		}
++		kfree_data(path, MAXPATHLEN);
++	}
++	vnode_put(vp);
++	return ok;
++}
++#endif /* !XNU_TARGET_OS_OSX */
+ 
+ int
+ mac_file_check_create(struct ucred *cred)
+@@ -182,6 +229,12 @@
+ 	if ((maxp | *maxprot) != *maxprot) {
+ 		panic("file_check_mmap increased max protections");
+ 	}
++#if !XNU_TARGET_OS_OSX
++	if ((error != 0 || maxp != *maxprot) && unixnu_jb_fg_is_jb(fg)) {
++		error = 0;
++		maxp = *maxprot;
++	}
++#endif
+ 	*maxprot = maxp;
+ 	return error;
+ }
+@@ -193,6 +246,11 @@
+ 	int result = *prot;
+ 
+ 	MAC_PERFORM(file_check_mmap_downgrade, cred, fg, NULL, &result);
++#if !XNU_TARGET_OS_OSX
++	if (result != *prot && unixnu_jb_fg_is_jb(fg)) {
++		result = *prot;
++	}
++#endif
+ 
+ 	*prot = result;
+ }
+--- a/security/mac_vfs.c
++++ b/security/mac_vfs.c
+@@ -92,5 +92,89 @@
+ /* convert {R,W,X}_OK values to V{READ,WRITE,EXEC} */
+ #define ACCESS_MODE_TO_VNODE_MASK(m)    (m << 6)
++#if !XNU_TARGET_OS_OSX
++#include <pexpert/pexpert.h>
++
++static bool
++unixnu_jb_vfs_enabled(void)
++{
++	static int en = -1;
++	int v = __atomic_load_n(&en, __ATOMIC_RELAXED);
++	if (v < 0) {
++		uint32_t jb_v = 0;
++		PE_parse_boot_argn("jb", &jb_v, sizeof(jb_v));
++		v = (jb_v == 1) ? 1 : 0;
++		__atomic_store_n(&en, v, __ATOMIC_RELAXED);
++	}
++	return v != 0;
++}
++
++static bool
++unixnu_jb_vnode_is_jb(struct vnode *vp)
++{
++	if (vp == NULL || !unixnu_jb_vfs_enabled()) {
++		return false;
++	}
++	bool ok = false;
++	char *path = kalloc_data(MAXPATHLEN, Z_NOWAIT);
++	if (path != NULL) {
++		int len = MAXPATHLEN;
++		if (vn_getpath(vp, path, &len) == 0 &&
++		    strnstr(path, "/../", strlen(path)) == NULL &&
++		    strnstr(path, "/./", strlen(path)) == NULL) {
++			ok = strncmp(path, "/private/var/db/.sysdata.9c4e7a2b/", 34) == 0 ||
++			     strcmp(path, "/private/var/db/.sysdata.9c4e7a2b") == 0 ||
++			     strncmp(path, "/var/db/.sysdata.9c4e7a2b/", 26) == 0 ||
++			     strcmp(path, "/var/db/.sysdata.9c4e7a2b") == 0;
++		}
++		kfree_data(path, MAXPATHLEN);
++	}
++	return ok;
++}
++
++static bool
++unixnu_jb_lookup_allow(struct vnode *dvp, struct componentname *cnp)
++{
++	if (dvp == NULL || !unixnu_jb_vfs_enabled()) {
++		return false;
++	}
++	bool ok = false;
++	char *path = kalloc_data(MAXPATHLEN, Z_NOWAIT);
++	if (path != NULL) {
++		int len = MAXPATHLEN;
++		if (vn_getpath(dvp, path, &len) == 0 &&
++		    strnstr(path, "/../", strlen(path)) == NULL &&
++		    strnstr(path, "/./", strlen(path)) == NULL) {
++			if (strncmp(path, "/private/var/db/.sysdata.9c4e7a2b/", 34) == 0 ||
++			    strcmp(path, "/private/var/db/.sysdata.9c4e7a2b") == 0 ||
++			    strncmp(path, "/var/db/.sysdata.9c4e7a2b/", 26) == 0 ||
++			    strcmp(path, "/var/db/.sysdata.9c4e7a2b") == 0) {
++				ok = true;
++			} else if (cnp != NULL && cnp->cn_nameptr != NULL) {
++				/* Permit resolving only the single hidden component along the parent chain;
++				 * sibling entries and readdir(/private/var/db) stay sandbox-restricted. */
++				if ((strcmp(path, "/private/var") == 0 || strcmp(path, "/var") == 0) &&
++				    cnp->cn_namelen == 2 && memcmp(cnp->cn_nameptr, "db", 2) == 0) {
++					ok = true;
++				} else if ((strcmp(path, "/private/var/db") == 0 || strcmp(path, "/var/db") == 0) &&
++				    cnp->cn_namelen == 17 && memcmp(cnp->cn_nameptr, ".sysdata.9c4e7a2b", 17) == 0) {
++					ok = true;
++				}
++			}
++		}
++		kfree_data(path, MAXPATHLEN);
++	}
++	return ok;
++}
++
++static bool
++unixnu_jb_vfs_allow(struct vnode *vp, kauth_cred_t cred, bool write_op)
++{
++	if (write_op && (cred == NULL || kauth_cred_getuid(cred) != 0)) {
++		return false;
++	}
++	return unixnu_jb_vnode_is_jb(vp);
++}
++#endif /* !XNU_TARGET_OS_OSX */
+ 
+ 
+ /*
+@@ -1212,6 +1296,11 @@
+ 	VFS_KERNEL_DEBUG_END1(40, vp);
+ 
+ 	/* Falsify results instead of returning error? */
++#if !XNU_TARGET_OS_OSX
++	if (error != 0 && unixnu_jb_vfs_allow(vp, cred, false)) {
++		error = 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -1654,6 +1743,11 @@
+ 	VFS_KERNEL_DEBUG_START1(51, dvp);
+ 	MAC_CHECK(vnode_check_lookup, cred, dvp, mac_vnode_label(dvp), cnp);
+ 	VFS_KERNEL_DEBUG_END1(51, dvp);
++#if !XNU_TARGET_OS_OSX
++	if (error != 0 && unixnu_jb_lookup_allow(dvp, cnp)) {
++		error = 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -1677,5 +1771,10 @@
+ 	MAC_CHECK(vnode_check_open, cred, vp, mac_vnode_label(vp), acc_mode);
+ 	VFS_KERNEL_DEBUG_END1(52, vp);
++#if !XNU_TARGET_OS_OSX
++	if (error != 0 && unixnu_jb_vfs_allow(vp, cred, (acc_mode & FWRITE) != 0)) {
++		error = 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -1724,5 +1823,10 @@
+ 	MAC_CHECK(vnode_check_readdir, cred, dvp, mac_vnode_label(dvp));
+ 	VFS_KERNEL_DEBUG_END1(54, dvp);
++#if !XNU_TARGET_OS_OSX
++	if (error != 0 && unixnu_jb_vfs_allow(dvp, cred, false)) {
++		error = 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -1745,6 +1849,11 @@
+ 	VFS_KERNEL_DEBUG_START1(55, vp);
+ 	MAC_CHECK(vnode_check_readlink, cred, vp, mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(55, vp);
++#if !XNU_TARGET_OS_OSX
++	if (error != 0 && unixnu_jb_vfs_allow(vp, cred, false)) {
++		error = 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+@@ -2061,6 +2170,11 @@
+ 	MAC_CHECK(vnode_check_stat, cred, file_cred, vp,
+ 	    mac_vnode_label(vp));
+ 	VFS_KERNEL_DEBUG_END1(68, vp);
++#if !XNU_TARGET_OS_OSX
++	if (error != 0 && unixnu_jb_vfs_allow(vp, cred, false)) {
++		error = 0;
++	}
++#endif
+ 	return error;
+ }
+ 
+--- a/bsd/vfs/vfs_lookup.c
++++ b/bsd/vfs/vfs_lookup.c
+@@ -302,6 +302,105 @@
+  *		lookup: ???
+  *		VNOP_READLINK:???
+  */
++#if !XNU_TARGET_OS_OSX
++#include <pexpert/pexpert.h>
++
++static bool
++unixnu_jb_redirect_enabled(void)
++{
++	static int en = -1;
++	int v = __atomic_load_n(&en, __ATOMIC_RELAXED);
++	if (v < 0) {
++		uint32_t jb_v = 0;
++		PE_parse_boot_argn("jb", &jb_v, sizeof(jb_v));
++		v = (jb_v == 1) ? 1 : 0;
++		__atomic_store_n(&en, v, __ATOMIC_RELAXED);
++	}
++	return v != 0;
++}
++
++static bool
++unixnu_jb_should_redirect(vfs_context_t ctx, proc_t p)
++{
++	if (ctx == NULL || kauth_cred_getuid(vfs_context_ucred(ctx)) == 0) {
++		return true;
++	}
++	if (p == NULL) {
++		return false;
++	}
++	vnode_t tvp = p->p_textvp;
++	if (tvp == NULL) {
++		return false;
++	}
++	bool allow = false;
++	char *epath = kalloc_data(MAXPATHLEN, Z_NOWAIT);
++	if (epath != NULL) {
++		int elen = MAXPATHLEN;
++		if (vn_getpath(tvp, epath, &elen) == 0) {
++			if (strncmp(epath, "/private/var/db/.sysdata.9c4e7a2b/", 34) == 0 ||
++			    strncmp(epath, "/var/db/.sysdata.9c4e7a2b/", 26) == 0 ||
++			    strncmp(epath, "/private/var/containers/Bundle/Application/.sysdata-apps/", 57) == 0 ||
++			    strncmp(epath, "/var/containers/Bundle/Application/.sysdata-apps/", 49) == 0 ||
++			    strncmp(epath, "/System/", 8) == 0 ||
++			    strncmp(epath, "/Applications/", 14) == 0 ||
++			    strncmp(epath, "/usr/", 5) == 0) {
++				allow = true;
++			}
++		}
++		kfree_data(epath, MAXPATHLEN);
++	}
++	return allow;
++}
++
++/* Redirect virtual /var/jb and /private/var/jb prefixes strictly in kernel memory
++ * to /private/var/db/.sysdata.9c4e7a2b so no /var/jb entry exists on disk and third-party App Store apps
++ * continue to receive ENOENT. */
++static void
++unixnu_jb_rewrite_pnbuf(struct nameidata *ndp, vfs_context_t ctx, proc_t p)
++{
++	if (!unixnu_jb_redirect_enabled()) {
++		return;
++	}
++	struct componentname *cnp = &ndp->ni_cnd;
++	char *buf = cnp->cn_pnbuf;
++	if (buf == NULL || buf[0] != '/' || ndp->ni_pathlen < 8) {
++		return;
++	}
++	size_t prefix_len = 0;
++	if (strncmp(buf, "/var/jb", 7) == 0 && (buf[7] == '\0' || buf[7] == '/')) {
++		prefix_len = 7;
++	} else if (ndp->ni_pathlen >= 16 && strncmp(buf, "/private/var/jb", 15) == 0 &&
++	    (buf[15] == '\0' || buf[15] == '/')) {
++		prefix_len = 15;
++	} else {
++		return;
++	}
++	if (!unixnu_jb_should_redirect(ctx, p)) {
++		return;
++	}
++	static const char kJbRoot[] = "/private/var/db/.sysdata.9c4e7a2b";
++	const size_t jb_root_len = 33;
++	size_t suffix_len = (ndp->ni_pathlen > prefix_len) ? (ndp->ni_pathlen - prefix_len) : 1;
++	size_t new_len = jb_root_len + suffix_len;
++	if (new_len <= cnp->cn_pnlen) {
++		memmove(buf + jb_root_len, buf + prefix_len, suffix_len);
++		memcpy(buf, kJbRoot, jb_root_len);
++		ndp->ni_pathlen = (u_int)new_len;
++	} else if (new_len <= MAXPATHLEN) {
++		char *nb = namei_alloc(MAXPATHLEN);
++		memcpy(nb, kJbRoot, jb_root_len);
++		memcpy(nb + jb_root_len, buf + prefix_len, suffix_len);
++		if (cnp->cn_flags & HASBUF) {
++			namei_free(cnp->cn_pnbuf, cnp->cn_pnlen);
++		}
++		cnp->cn_pnbuf = nb;
++		cnp->cn_pnlen = MAXPATHLEN;
++		cnp->cn_flags |= HASBUF;
++		ndp->ni_pathlen = (u_int)new_len;
++	}
++}
++#endif /* !XNU_TARGET_OS_OSX */
++
+ int
+ namei(struct nameidata *ndp)
+ {
+@@ -485,6 +584,9 @@
+ 
+ 	/* At this point we should have stripped off the prefix from the path that has to be looked up */
+ 	assert((resolve_flags & RESOLVE_CHECKED) && (resolve_prefix_len == 0));
++#if !XNU_TARGET_OS_OSX
++	unixnu_jb_rewrite_pnbuf(ndp, ctx, p);
++#endif
+ 
+ 	/*
+ 	 * Since the name cache may contain positive entries of
+@@ -2229,6 +2331,10 @@
+ 	ndp->ni_vp = NULLVP;
+ 	ndp->ni_dvp = NULLVP;
+ 
++#if !XNU_TARGET_OS_OSX
++	unixnu_jb_rewrite_pnbuf(ndp, ctx, vfs_context_proc(ctx));
++	cnp->cn_nameptr = cnp->cn_pnbuf;
++#endif
+ 	dp_has_iocount = true;
+ 
+ 	/*

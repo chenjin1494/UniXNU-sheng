@@ -13,6 +13,7 @@
 #include <sys/kauth.h>
 #include <sys/sysctl.h>
 #include <IOKit/IOLib.h>
+#include <kern/thread.h>
 #include <pexpert/pexpert.h>
 
 #define BDE_DC __attribute__((section("__DATA_CONST,__const")))
@@ -40,6 +41,77 @@ static int unixnu_prev_log SYSCTL_HANDLER_ARGS {
 static const char d_prev_log[] BDE_DC = "The previous run's UFS log, copied before this run's log writer started";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_prev_log, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_prev_log, "S",
             d_prev_log);
+
+// Root-only userspace control for rebooting back into fastboot:
+//   0 = clear PMIC SDAM bootloader mark (normal reboot)
+//   1 = mark PMIC SDAM bootloader + orderly reboot_kernel(RB_AUTOBOOT)
+//   2 = immediate mark PMIC SDAM bootloader + PSCI SYSTEM_RESET
+extern int boot_reset_mark_bootloader(char *, unsigned) __attribute__((weak_import));
+extern int boot_reset_clear_bootloader(char *, unsigned) __attribute__((weak_import));
+extern int boot_reset_bootloader(char *, unsigned) __attribute__((weak_import));
+extern int reboot_kernel(int howto, char *message);
+static void sheng_reboot_orderly_thread(void *arg, wait_result_t wr) {
+  (void)arg; (void)wr;
+  IOSleep(150);
+  reboot_kernel(0 /* RB_AUTOBOOT */, (char *)"sheng-fastboot");
+}
+static void sheng_reboot_force_thread(void *arg, wait_result_t wr) {
+  (void)arg; (void)wr;
+  char text[128];
+  IOSleep(100);
+  if (&boot_reset_bootloader) boot_reset_bootloader(text, sizeof text);
+}
+static volatile uint32_t sheng_reboot_in_progress = 0;
+static int sheng_reboot_bootloader_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(arg1, arg2)
+  int value = 0;
+  const int error = sysctl_handle_int(oidp, &value, 0, req);
+  if (error || !req->newptr) return error;
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  char text[128];
+  if (value == 0) {
+    if (!&boot_reset_clear_bootloader) return ENOTSUP;
+    const int rc = boot_reset_clear_bootloader(text, sizeof text);
+    IOLog("[sheng-reboot] %s\n", text);
+    return rc ? EIO : 0;
+  }
+  if (value == 1) {
+    if (!&boot_reset_mark_bootloader) return ENOTSUP;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&sheng_reboot_in_progress, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return EBUSY;
+    const int rc = boot_reset_mark_bootloader(text, sizeof text);
+    IOLog("[sheng-reboot] orderly %s\n", text);
+    if (rc) {
+      __atomic_store_n(&sheng_reboot_in_progress, 0u, __ATOMIC_RELEASE);
+      return EIO;
+    }
+    thread_t t = NULL;
+    if (kernel_thread_start(sheng_reboot_orderly_thread, NULL, &t) != KERN_SUCCESS) {
+      __atomic_store_n(&sheng_reboot_in_progress, 0u, __ATOMIC_RELEASE);
+      return EAGAIN;
+    }
+    thread_deallocate(t);
+    return 0;
+  }
+  if (value == 2) {
+    if (!&boot_reset_bootloader) return ENOTSUP;
+    uint32_t expected = 0;
+    if (!__atomic_compare_exchange_n(&sheng_reboot_in_progress, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+      return EBUSY;
+    thread_t t = NULL;
+    if (kernel_thread_start(sheng_reboot_force_thread, NULL, &t) != KERN_SUCCESS) {
+      __atomic_store_n(&sheng_reboot_in_progress, 0u, __ATOMIC_RELEASE);
+      return EAGAIN;
+    }
+    thread_deallocate(t);
+    return 0;
+  }
+  return EINVAL;
+}
+static const char d_reboot_bl[] BDE_DC = "Reboot to fastboot (0=clear mark, 1=orderly fastboot, 2=immediate fastboot)";
+SYSCTL_PROC(_kern, OID_AUTO, sheng_reboot_bootloader, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            sheng_reboot_bootloader_sysctl, "I", d_reboot_bl);
 
 // The WiFi module's last 512 lines (WifiProbe.cpp), oldest first, each "<ms since its first line> <level> <text>"; ENOENT before the
 // first. The board log keeps only the lines each 2 s slot had room for. Read with `sysctl -n kern.unixnu_wifi_log`.
@@ -97,6 +169,12 @@ extern volatile uint32_t native_touch_doze[4] __attribute__((weak_import));
 static int unixnu_touch_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   if (!&native_touch_snapshot || !&native_touch_snapshot_request || !&native_touch_snapshot_seq || !&native_touch_doze) return ENOENT;
+  // Pass 1 (size probe): skip the 2 s frame wait and report the upper-bound formatted capacity so
+  // Pass 2 never fails with ENOMEM if node deltas or active fingers expand between passes.
+  if (req->oldptr == USER_ADDR_NULL) {
+    req->oldidx = SHENG_TOUCH_DIAG_TEXT;
+    return 0;
+  }
   const uint32_t before = __atomic_load_n(&native_touch_snapshot_seq, __ATOMIC_ACQUIRE) & ~1u;
   __atomic_store_n(&native_touch_snapshot_request, 1u, __ATOMIC_RELEASE);
   uint32_t seq = before;
@@ -134,10 +212,10 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_touch_diag, CTLTYPE_STRING | CTLFLAG_RD | CT
 
 #define SHENG_FAIRPLAY_LOAD(symbol) (&(symbol) ? __atomic_load_n(&(symbol), __ATOMIC_RELAXED) : 0)
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Read-only telemetry for SoftwareAES hardware-key selectors and per-process hv_vmm_present filtering.
 // Read with `sysctl -n kern.unixnu_fairplay_diag`.
 #include "FairPlayDiagExport.h"
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 extern volatile uint32_t native_aes_registered __attribute__((weak_import));
 extern volatile uint32_t native_aes_fairplay_key_uses __attribute__((weak_import));
 extern volatile uint32_t native_aes_fairplay_89c_uses __attribute__((weak_import));
@@ -149,6 +227,7 @@ extern volatile uint32_t native_aes_key_queries __attribute__((weak_import));
 extern volatile uint32_t native_aes_refused_queries __attribute__((weak_import));
 extern volatile uint32_t native_aes_last_refused_query __attribute__((weak_import));
 extern volatile uint32_t native_aes_bad_requests __attribute__((weak_import));
+#endif
 extern volatile uint32_t native_vmm_hide_hits __attribute__((weak_import));
 static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
@@ -157,8 +236,9 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
   if (!PE_parse_boot_argn("vmm-hide", hide, sizeof hide)) hide[0] = 0;
   hide[sizeof hide - 1] = 0;
   const struct sheng_fairplay_diag diag = {
-      .aes_registered = SHENG_FAIRPLAY_LOAD(native_aes_registered),
       .vmm_hide_hits = SHENG_FAIRPLAY_LOAD(native_vmm_hide_hits),
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
+      .aes_registered = SHENG_FAIRPLAY_LOAD(native_aes_registered),
       .fairplay_uses = SHENG_FAIRPLAY_LOAD(native_aes_fairplay_key_uses),
       .fairplay_89c_uses = SHENG_FAIRPLAY_LOAD(native_aes_fairplay_89c_uses),
       .nonce_uses = SHENG_FAIRPLAY_LOAD(native_aes_nonce_key_uses),
@@ -169,6 +249,7 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
       .refused_queries = SHENG_FAIRPLAY_LOAD(native_aes_refused_queries),
       .last_refused_query = SHENG_FAIRPLAY_LOAD(native_aes_last_refused_query),
       .bad_requests = SHENG_FAIRPLAY_LOAD(native_aes_bad_requests),
+#endif
   };
   const size_t length = sheng_fairplay_diag_text(&diag, hide, text, sizeof text);
   return SYSCTL_OUT(req, text, length);
@@ -176,7 +257,6 @@ static int unixnu_fairplay_diag SYSCTL_HANDLER_ARGS {
 static const char d_fp_diag[] BDE_DC = "SoftwareAES selector, question and malformed-request counters and vmm-hide telemetry";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fairplay_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fairplay_diag, "A",
             d_fp_diag);
-#endif
 
 // Read-only telemetry for AppleKeyStoreState selectors, per-user bag handles (< -3) and recent non-wrap calls.
 // Read with `sysctl -n kern.unixnu_aks_diag`.
@@ -197,6 +277,20 @@ extern volatile uint32_t native_aks_user_sel_count[SHENG_AKS_DIAG_SELECTORS] __a
 extern volatile int32_t native_aks_user_sel_rc[SHENG_AKS_DIAG_SELECTORS] __attribute__((weak_import));
 extern volatile uint32_t native_aks_ring_seq __attribute__((weak_import));
 extern struct sheng_aks_ring_entry native_aks_ring[SHENG_AKS_DIAG_RING] __attribute__((weak_import));
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+extern volatile uint32_t native_acm_stage __attribute__((weak_import));
+extern volatile uint32_t native_acm_opens __attribute__((weak_import));
+extern volatile uint32_t native_acm_calls __attribute__((weak_import));
+extern volatile uint32_t native_acm_contexts __attribute__((weak_import));
+extern volatile uint32_t native_acm_last_op __attribute__((weak_import));
+extern volatile int32_t native_acm_last_rc __attribute__((weak_import));
+extern volatile uint32_t native_acm_note_verified __attribute__((weak_import));
+extern volatile uint32_t native_acm_clear_verified __attribute__((weak_import));
+#endif
+extern int native_aks_keybag_enabled(void) __attribute__((weak_import));
+extern void native_aks_query_keybag_state(_Bool *hasPasscodeOut, _Bool *lockedOut,
+                                          uint32_t *failedOut, uint32_t *blockedSecOut) __attribute__((weak_import));
+extern uint64_t native_aks_keybag_secret_epoch(void) __attribute__((weak_import));
 static int unixnu_aks_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   struct sheng_aks_diag *diag = IOMallocData(sizeof *diag);
@@ -238,6 +332,28 @@ static int unixnu_aks_diag SYSCTL_HANDLER_ARGS {
         }
       }
     }
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+    diag->acm_stage = SHENG_FAIRPLAY_LOAD(native_acm_stage);
+    diag->acm_opens = SHENG_FAIRPLAY_LOAD(native_acm_opens);
+    diag->acm_calls = SHENG_FAIRPLAY_LOAD(native_acm_calls);
+    diag->acm_contexts = SHENG_FAIRPLAY_LOAD(native_acm_contexts);
+    diag->acm_last_op = SHENG_FAIRPLAY_LOAD(native_acm_last_op);
+    if (&native_acm_last_rc) diag->acm_last_rc = __atomic_load_n(&native_acm_last_rc, __ATOMIC_RELAXED);
+    diag->acm_note_verified = SHENG_FAIRPLAY_LOAD(native_acm_note_verified);
+    diag->acm_clear_verified = SHENG_FAIRPLAY_LOAD(native_acm_clear_verified);
+#endif
+    diag->kb_enabled = &native_aks_keybag_enabled ? (uint32_t)(native_aks_keybag_enabled() > 0) : 0u;
+    if (diag->kb_enabled && &native_aks_query_keybag_state) {
+      _Bool has_passcode = 0, locked = 0;
+      uint32_t failed = 0u, blocked = 0u;
+      native_aks_query_keybag_state(&has_passcode, &locked, &failed, &blocked);
+      diag->kb_has_passcode = has_passcode ? 1u : 0u;
+      diag->kb_locked = locked ? 1u : 0u;
+      diag->kb_sls = locked ? 1u : (has_passcode ? 0u : 3u);
+      diag->kb_failed = failed;
+      diag->kb_blocked = blocked;
+      diag->kb_epoch = &native_aks_keybag_secret_epoch ? (uint32_t)native_aks_keybag_secret_epoch() : 0u;
+    }
     const size_t length = sheng_aks_diag_text(diag, text, SHENG_AKS_DIAG_TEXT);
     error = SYSCTL_OUT(req, text, length);
   }
@@ -249,7 +365,6 @@ static const char d_aks_diag[] BDE_DC = "AppleKeyStoreState selector, per-user h
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_aks_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_aks_diag, "A",
             d_aks_diag);
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 // Device-tree properties asked for by name and not found (the XNU patch iokit-dt-property-miss-report.patch records the
 // last 64). Read with `sysctl -n kern.unixnu_dt_miss`; empty when the kernel lacks the patch.
 #include "DtMissExport.h"
@@ -337,7 +452,6 @@ static int unixnu_fp_calls SYSCTL_HANDLER_ARGS {
 static const char d_fp_calls[] BDE_DC = "External-method calls to FairPlayIOKit user clients";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_fp_calls, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_fp_calls, "A",
             d_fp_calls);
-#endif
 
 // Read-only live battery, charger and MiPPS auth counters (ShengBattery.cpp); reading never touches hardware or blocks.
 // Read with `sysctl -n kern.unixnu_charger_diag`.
@@ -520,6 +634,21 @@ static const char d_als_diag[] BDE_DC = "Read-only QSH ALS, QRTR, TFTP and FastR
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_als_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_als_diag, "A",
             d_als_diag);
 
+// Read-only live QSH IMU (ICM-4x6xx accel + device_orient) telemetry; zero heap allocations, never blocks.
+// Read with `sysctl -n kern.unixnu_imu`.
+extern size_t sheng_imu_format_diag(char *buf, size_t cap) __attribute__((weak_import));
+static int unixnu_imu SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&sheng_imu_format_diag) return ENOENT;
+  char text[256];
+  const size_t n = sheng_imu_format_diag(text, sizeof text);
+  if (n == 0) return ENOTSUP;
+  return SYSCTL_OUT(req, text, n + 1);
+}
+static const char d_imu[] BDE_DC = "Read-only QSH IMU accelerometer and orientation telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_imu, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_imu, "A",
+            d_imu);
+
 // The cached CPU sampler is independent of diagnostic export; reading never polls hardware or starts the governor.
 #include "CpuFreqSnapshot.h"
 extern size_t sheng_cpufreq_snapshot_text(char *, size_t) __attribute__((weak_import));
@@ -577,6 +706,51 @@ static int unixnu_mic_diag SYSCTL_HANDLER_ARGS {
 static const char d_mic_diag[] BDE_DC = "Read-only microphone bring-up and AudioReach capture status";
 SYSCTL_PROC(_kern, OID_AUTO, unixnu_mic_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_mic_diag, "A",
             d_mic_diag);
+
+// Read-only live audio DSP, amplifier, pre-amp PCM peak and NativeIOA2 playback telemetry; stack buffer only, never blocks.
+// Read with `sysctl -n kern.unixnu_audio_diag`.
+extern volatile int32_t native_audio_service[8] __attribute__((weak_import));
+extern void sheng_audio_ioa2_diag_snapshot(uint32_t out[10]) __attribute__((weak_import));
+static int unixnu_audio_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_audio_stats) return ENOTSUP;
+  char text[384];
+  const volatile int32_t *a = native_audio_stats;
+  const int32_t st = __atomic_load_n(&a[0], __ATOMIC_RELAXED);
+  const int32_t dsp = __atomic_load_n(&a[1], __ATOMIC_RELAXED);
+  const int32_t sent = __atomic_load_n(&a[4], __ATOMIC_RELAXED);
+  const int32_t done = __atomic_load_n(&a[5], __ATOMIC_RELAXED);
+  const int32_t amps = __atomic_load_n(&a[6], __ATOMIC_RELAXED);
+  const int32_t pll = __atomic_load_n(&a[7], __ATOMIC_RELAXED);
+  const int32_t amp_err = __atomic_load_n(&a[8], __ATOMIC_RELAXED);
+  const uint32_t io_cnt = (uint32_t)__atomic_load_n(&a[14], __ATOMIC_RELAXED);
+  const uint32_t out_starts = io_cnt & 0xffu;
+  const uint32_t in_starts = (io_cnt >> 8) & 0xffu;
+  const uint32_t out_stops = (io_cnt >> 16) & 0xffu;
+  const uint32_t in_stops = (io_cnt >> 24) & 0xffu;
+  const uint32_t svc_peak = &native_audio_service ? (uint32_t)__atomic_load_n(&native_audio_service[7], __ATOMIC_RELAXED) : 0u;
+  const uint32_t out_peak = svc_peak & 0xffffu;
+  const uint32_t in_peak = (svc_peak >> 16) & 0xffffu;
+  uint32_t ioa2[10] = {0};
+  if (&sheng_audio_ioa2_diag_snapshot) sheng_audio_ioa2_diag_snapshot(ioa2);
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wformat-nonliteral"
+  static const char f_audio[] BDE_DC =
+      "audio: st=%d dsp=%d sent=%d done=%d amps=%x pll=%x amp_err=%x starts=%u/%u stops=%u/%u out_peak=%u in_peak=%u\n"
+      "ioa2: active=%u pub=%u spk_run=%u spk_vol=%u spk_starts=%u out_epoch=%u mic_run=%u mic_starts=%u in_epoch=%u ring_peak=%u\n";
+  const int n = snprintf(text, sizeof text, f_audio,
+                         st, dsp, sent, done, amps, pll, amp_err,
+                         out_starts, in_starts, out_stops, in_stops, out_peak, in_peak,
+                         ioa2[9], ioa2[0], ioa2[1], ioa2[2], ioa2[3], ioa2[4],
+                         ioa2[5], ioa2[6], ioa2[7], ioa2[8]);
+#pragma clang diagnostic pop
+  if (n <= 0) return ENOTSUP;
+  const size_t len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1;
+  return SYSCTL_OUT(req, text, len + 1);
+}
+static const char d_audio_diag[] BDE_DC = "Read-only audio DSP, amplifier, PCM peak and NativeIOA2 playback telemetry";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_audio_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0, unixnu_audio_diag, "A",
+            d_audio_diag);
 
 extern volatile uint32_t native_wifi_stats[29] __attribute__((weak_import));
 extern volatile uint32_t native_wifi_mhi[16] __attribute__((weak_import));
@@ -1346,6 +1520,7 @@ static void latency_tick(void) {
 enum {DiagShots = 24, DiagBurst = 6, DiagBurstEvery = 10};
 extern volatile uint64_t native_gop_virtual __attribute__((weak_import));
 extern void native_legacy_direct_snapshot(void) __attribute__((weak_import));   // direct scanout: the surface on screen into the boot memory
+extern _Bool native_legacy_direct_snapshot_ok(void) __attribute__((weak_import));
 extern uint32_t native_legacy_phase1_latch_snapshot(void *, uint32_t) __attribute__((weak_import));
 extern uint32_t native_legacy_phase1_e1_snapshot(void *, uint32_t) __attribute__((weak_import));
 enum { Phase1DisplayCapacity = 32 + 32768 * 48, Phase1E1Capacity = 32 + 8192 * 48 };
@@ -1362,6 +1537,8 @@ extern volatile uint32_t native_legacy_scan_return[3] __attribute__((weak_import
 extern volatile uint64_t native_legacy_e1_stats[16] __attribute__((weak_import));
 extern volatile uint64_t native_legacy_c2_stats[8] __attribute__((weak_import));
 extern volatile uint32_t native_legacy_direct[14] __attribute__((weak_import));
+extern volatile uint32_t native_legacy_plane_stats[28] __attribute__((weak_import));
+extern volatile uint64_t native_legacy_video_store[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_method_stats[22][4] __attribute__((weak_import));
 extern volatile uint64_t native_adreno_submit_us[8] __attribute__((weak_import));
 extern volatile uint32_t native_adreno_bo_memory[8] __attribute__((weak_import));
@@ -1377,6 +1554,16 @@ extern volatile uint32_t sheng_edge_cross_type_steals[2] __attribute__((weak_imp
 extern volatile uint32_t sheng_edge_idle_beside_excess[2] __attribute__((weak_import));
 extern volatile int32_t sheng_sleep_stats[8] __attribute__((weak_import));
 extern volatile int32_t native_buttons_stats[10] __attribute__((weak_import));
+extern volatile uint32_t native_buttons_trace[16] __attribute__((weak_import));
+extern volatile uint32_t native_buttons_trace_idx __attribute__((weak_import));
+extern volatile uint32_t native_legacy_swap_dbg[16] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_ubwc_diag[10] __attribute__((weak_import));
+extern volatile uint32_t native_dpu9_live_diag[16] __attribute__((weak_import));
+extern uint32_t native_dpu9_layer_stats[2][5] __attribute__((weak_import));
+extern uint32_t native_dpu9_motion_stats[7] __attribute__((weak_import));
+extern uint32_t native_dpu9_video_stats[15] __attribute__((weak_import));
+extern volatile int32_t native_dpu9_ubwc_mode __attribute__((weak_import));
 extern unsigned sheng_thermal_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 
 // Live read-only display/GPU telemetry snapshot for SSH 120 Hz A/B benchmarking without rebooting into linux-log.
@@ -1405,6 +1592,12 @@ SYSCTL_PROC(_kern, OID_AUTO, unixnu_p1disp01, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLF
 static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
 #pragma unused(oidp, arg1, arg2)
   enum { DispDiagCap = 8192 };
+  // Pass 1 (size probe): return the upper-bound capacity without formatting live counters so
+  // Pass 2 never hits ENOMEM when counters gain digits or sections activate between passes.
+  if (req->oldptr == USER_ADDR_NULL) {
+    req->oldidx = DispDiagCap;
+    return 0;
+  }
   char *text = IOMallocData(DispDiagCap);
   uint64_t *dobs = IOMallocData(40 * sizeof(uint64_t));
   if (!text || !dobs) {
@@ -1455,11 +1648,82 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile uint32_t *d = native_legacy_direct;
     DD_PUT(f_dir, d[0], d[1], d[2], d[3], d[4], d[0] ? d[5] / d[0] : 0, d[6], d[7], d[8], d[9], d[10], d[11], d[12], d[13]);
   }
+  if (&native_legacy_video_store) {
+    static const char f_store[] BL_DC_STR =
+      "[video store] nv12=%llu p010=%llu inherit=%llu fail=%llu bytes=%llu total_us=%llu max_us=%llu stale=%llu\n";
+    unsigned long long store[8];
+    for (unsigned i = 0; i < 8; ++i)
+      store[i] = __atomic_load_n(&native_legacy_video_store[i], __ATOMIC_RELAXED);
+    DD_PUT(f_store, store[0], store[1], store[2], store[3], store[4], store[5], store[6], store[7]);
+  }
+  if (&native_legacy_plane_stats) {
+    static const char f_proposals[] BL_DC_STR =
+      "[planes in] update=%u/%u/%u/%u yuv=%u/%u/%u/%u accepted_yuv=%u rejected_yuv=%u reject=%u/%u/%u/%u detail=%u/%u/%u/%u/%u valid3=%u valid4=%u\n";
+    static const char f_effective[] BL_DC_STR =
+      "[planes out] dual=%u three_yuv=%u four_yuv=%u four_dual=%u desktop_pair_cursor=%u cursor=%u active=%x yuv=%x\n";
+    uint32_t p[28];
+    for (unsigned i = 0; i < 28; ++i)
+      p[i] = __atomic_load_n(&native_legacy_plane_stats[i], __ATOMIC_RELAXED);
+    DD_PUT(f_proposals, p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
+           p[12], p[13], p[14], p[15], p[16], p[17], p[18], p[19], p[20]);
+    DD_PUT(f_effective, p[21], p[22], p[23], p[24], p[26], p[25] & 15u, (p[25] >> 4) & 15u, (p[25] >> 8) & 15u);
+  }
   if (&native_legacy_swapstat) {
     static const char f_sw[] BL_DC_STR =
       "[swap stats] validated=%u kicks=%u in_flight=%u not_ready=%u no_head=%u latch=%u fence_waits=%u copy=%u blank=%u flips=%u latches=%u retires=%u slow=%u longest=%uus max_depth=%u\n";
     const volatile uint32_t *w = native_legacy_swapstat;
     DD_PUT(f_sw, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7], w[8], w[9], w[10], w[11], w[12], w[13], w[15]);
+  }
+  if (&native_legacy_swap_dbg) {
+    static const char f_swd[] BL_DC_STR =
+      "[swap dbg] vb=%u vwb=%u vdup=%u vid=%u vupd=0x%x vopt2=%u rfail=%u rid=%u pre=%u post=%u to=%u flg=0x%x to8636=%u toid=%u kblk=%u kskip=0x%x\n";
+    const volatile uint32_t *g = native_legacy_swap_dbg;
+    DD_PUT(f_swd, g[0], g[1], g[2], g[3], g[4], g[5], g[6], g[7], g[8], g[9], g[10], g[11], g[12], g[13], g[14], g[15]);
+  }
+  if (&native_dpu9_stats && native_dpu9_stats[0] != 0) {
+    static const char f_dpu9[] BL_DC_STR =
+      "[dpu9] reg=%d pres=%d fast=%d full=%d lat=%d hbb=%d err=%d dcs=%d\n";
+    const volatile int32_t *s = native_dpu9_stats;
+    DD_PUT(f_dpu9, s[0], s[1], s[2], s[3], s[4], s[5], s[6], s[7]);
+    if (&native_dpu9_ubwc_diag) {
+      static const char f_ubwc[] BL_DC_STR =
+        "[dpu9 ubwc] mode=%d ready=%u dec=%x mdss144=%x ctrl2=%u pred=%u flips=%u uerr=%u last=%x reg=%u hbb=%u\n";
+      const volatile uint32_t *u = native_dpu9_ubwc_diag;
+      const int32_t m = &native_dpu9_ubwc_mode ? native_dpu9_ubwc_mode : 0;
+      DD_PUT(f_ubwc, m, u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9]);
+    }
+    if (&native_dpu9_live_diag) {
+      static const char f_live[] BL_DC_STR =
+        "[dpu9 hw] split=%u boot_lm=%x/%x boot_b3=%x/%x boot_v1x=%u boot_ctl=%x/%x ctl=%x/%x am=%x pm=%x b3=%x b4=%x v0fmt=%x v0op=%x\n";
+      const volatile uint32_t *v = native_dpu9_live_diag;
+      DD_PUT(f_live, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14], v[15]);
+    }
+    if (&native_dpu9_motion_stats) {
+      static const char f_motion[] BL_DC_STR =
+        "[dpu9 motion] flip=%u cursor=%u combined=%u full=%u split_crop=%u fallback=%u video=%u\n";
+      uint32_t m[7];
+      for (unsigned i = 0; i < 7; ++i)
+        m[i] = __atomic_load_n(&native_dpu9_motion_stats[i], __ATOMIC_RELAXED);
+      DD_PUT(f_motion, m[0], m[1], m[2], m[3], m[4], m[5], m[6]);
+    }
+    if (&native_dpu9_video_stats) {
+      static const char f_video[] BL_DC_STR =
+        "[dpu9 video] armed=%u done=%u exit=%u skew=%u wait_left=%u wait_right=%u catchup=%u unavailable=%u reset=%u wait_both=%u periods=%u/%u/%u/%u superseded=%u\n";
+      uint32_t v[15];
+      for (unsigned i = 0; i < 15; ++i)
+        v[i] = __atomic_load_n(&native_dpu9_video_stats[i], __ATOMIC_RELAXED);
+      DD_PUT(f_video, v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8], v[9], v[10], v[11], v[12], v[13], v[14]);
+    }
+    if (&native_dpu9_layer_stats) {
+      static const char f_layers[] BL_DC_STR =
+        "[dpu9 layers] n=0/1/2/3/4 present=%u/%u/%u/%u/%u latched=%u/%u/%u/%u/%u\n";
+      uint32_t counts[2][5];
+      for (unsigned row = 0; row < 2; ++row)
+        for (unsigned n = 0; n < 5; ++n)
+          counts[row][n] = __atomic_load_n(&native_dpu9_layer_stats[row][n], __ATOMIC_RELAXED);
+      DD_PUT(f_layers, counts[0][0], counts[0][1], counts[0][2], counts[0][3], counts[0][4],
+             counts[1][0], counts[1][1], counts[1][2], counts[1][3], counts[1][4]);
+    }
   }
   if (&native_legacy_phase1_snapshot && native_legacy_phase1_snapshot(dobs, 40)) {
     static const char f_dobs[] BL_DC_STR = "[direct obs] %02x %016llx %016llx %016llx %016llx\n";
@@ -1556,6 +1820,22 @@ static int unixnu_disp_diag SYSCTL_HANDLER_ARGS {
     const volatile int32_t *bs = &native_buttons_stats ? native_buttons_stats : NULL;
     DD_PUT(f_slp, sheng_sleep_stats[0], sheng_sleep_stats[1], sheng_sleep_stats[2], sheng_sleep_stats[3],
            sheng_sleep_stats[6], sheng_sleep_stats[7], bs ? bs[0] : 0, bs ? bs[1] : 0, bs ? bs[2] : 0);
+    if (bs) {
+      static const char f_btn[] BL_DC_STR =
+        "[btn diag] mask=0x%x apid=%d/%d other=%d err=%d spur=%d idx=%u";
+      const uint32_t tidx = &native_buttons_trace_idx ? native_buttons_trace_idx : 0u;
+      DD_PUT(f_btn, bs[3], bs[4], bs[5], bs[6], bs[8], bs[9], tidx);
+      if (&native_buttons_trace && tidx) {
+        const unsigned count = tidx < 4u ? tidx : 4u;
+        static const char f_be[] BL_DC_STR = " %u:0x%08x";
+        for (unsigned bi = 0; bi < count; ++bi) {
+          const unsigned slot = (tidx - 1u - bi) & 7u;
+          DD_PUT(f_be, native_buttons_trace[slot * 2u], native_buttons_trace[slot * 2u + 1u]);
+        }
+      }
+      static const char f_nl[] BL_DC_STR = "\n";
+      DD_PUT(f_nl);
+    }
   }
   if (&armcpu_sleep_deep && armcpu_sleep_deep[0] != 0u) {
     static const char f_sdp[] BL_DC_STR =
@@ -2205,3 +2485,359 @@ int boot_diag_stream(boot_diag_emit_t emit, void *arg) {
   IOFreeAligned(chunk, DiagChunk);
   return rc;
 }
+
+// ============================================================================
+// Phase 5: Root-only kernel KVM (live framebuffer snapshot + input injection)
+// None of these sysctls set CTLFLAG_ANYBODY, and all three enforce uid == 0.
+// ============================================================================
+#include "KvmCore.h"
+
+extern int sheng_touch_inject(uint32_t action, uint32_t id, uint32_t ui_x, uint32_t ui_y) __attribute__((weak_import));
+extern void sheng_touch_inject_status(uint32_t *active_count, uint32_t *auto_releases) __attribute__((weak_import));
+extern _Bool sheng_buttons_press(uint32_t mask, uint32_t ms) __attribute__((weak_import));
+
+static IOLock *g_kvm_fb_lock;
+static uint8_t *g_kvm_fb_buf;
+static size_t g_kvm_fb_cap;
+static uint32_t g_kvm_fb_last_flip;
+static uint32_t g_kvm_fb_delivered_flip;
+static uint64_t g_kvm_fb_last_snap_ns;
+static uint64_t g_kvm_fb_last_full_ns;
+static int g_kvm_fb_has_cache;
+static uint16_t g_kvm_fb_src_w, g_kvm_fb_src_h;
+static uint16_t g_kvm_fb_last_flags;
+
+static IOLock *kvm_fb_get_lock(void) {
+  IOLock *lock = __atomic_load_n(&g_kvm_fb_lock, __ATOMIC_ACQUIRE);
+  if (lock) return lock;
+  IOLock *candidate = IOLockAlloc();
+  if (!candidate) return NULL;
+  if (__atomic_compare_exchange_n(&g_kvm_fb_lock, &lock, candidate, false,
+                                  __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return candidate;
+  }
+  IOLockFree(candidate);
+  return lock;
+}
+
+static uint64_t kvm_now_ns(void) {
+  uint64_t ns = 0;
+  absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+  return ns;
+}
+
+static int unixnu_fb_frame_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  IOLock *lock = kvm_fb_get_lock();
+  if (!lock) return ENOMEM;
+  IOLockLock(lock);
+
+  const uint32_t flip_count = &native_legacy_direct ? native_legacy_direct[0] : 0u;
+  const uint64_t now_ns = kvm_now_ns();
+  const size_t pix_bytes = (size_t)KVM_FB_DEFAULT_W * KVM_FB_DEFAULT_H * 2u;
+  const size_t full_bytes = sizeof(struct kvm_fb_header) + pix_bytes;
+
+  int do_snap = 0;
+  int send_unchanged = 0;
+  kvm_fb_decide(flip_count, g_kvm_fb_last_flip, g_kvm_fb_has_cache,
+                now_ns, g_kvm_fb_last_snap_ns, g_kvm_fb_last_full_ns,
+                &do_snap, &send_unchanged);
+
+  if ((send_unchanged && g_kvm_fb_delivered_flip == flip_count) ||
+      (req->oldptr != USER_ADDR_NULL && req->oldlen == sizeof(struct kvm_fb_header) && g_kvm_fb_has_cache)) {
+    struct kvm_fb_header hdr = {
+      .magic = KVM_FB_MAGIC,
+      .version = KVM_FB_VERSION,
+      .flip_count = g_kvm_fb_last_flip,
+      .width = KVM_FB_DEFAULT_W,
+      .height = KVM_FB_DEFAULT_H,
+      .format = KVM_FB_FMT_RGB565,
+      .flags = (uint16_t)(g_kvm_fb_last_flags | KVM_FB_FLAG_UNCHANGED),
+      .src_width = g_kvm_fb_src_w,
+      .src_height = g_kvm_fb_src_h,
+      .pixel_bytes = 0u,
+      .reserved = 0u,
+    };
+    IOLockUnlock(lock);
+    return SYSCTL_OUT(req, &hdr, sizeof hdr);
+  }
+
+  if (!g_kvm_fb_buf) {
+    g_kvm_fb_buf = IOMallocAligned(full_bytes, PAGE_SIZE);
+    if (!g_kvm_fb_buf) {
+      IOLockUnlock(lock);
+      return ENOMEM;
+    }
+    g_kvm_fb_cap = full_bytes;
+    memset(g_kvm_fb_buf, 0, full_bytes);
+  }
+
+  if (do_snap) {
+    PE_Video video = {};
+    uint16_t flags = 0u;
+    if (!(&native_gop_virtual && native_gop_virtual && !PE_current_console(&video) &&
+          video.v_depth == 32 && video.v_width >= 4 && video.v_height >= 4 &&
+          video.v_width <= 16384 && video.v_height <= 16384 &&
+          video.v_rowBytes >= video.v_width * 4)) {
+      flags |= KVM_FB_FLAG_NO_GOP;
+      struct kvm_fb_header hdr = {
+        .magic = KVM_FB_MAGIC,
+        .version = KVM_FB_VERSION,
+        .flip_count = flip_count,
+        .width = 0u,
+        .height = 0u,
+        .format = KVM_FB_FMT_RGB565,
+        .flags = flags,
+        .src_width = 0u,
+        .src_height = 0u,
+        .pixel_bytes = 0u,
+        .reserved = 0u,
+      };
+      IOLockUnlock(lock);
+      return SYSCTL_OUT(req, &hdr, sizeof hdr);
+    }
+    if (!flip_count) flags |= KVM_FB_FLAG_DIRECT_BOOT;
+    int snap_ok = 1;
+    if (flip_count) {
+      if (&native_legacy_direct_snapshot_ok) {
+        snap_ok = native_legacy_direct_snapshot_ok() ? 1 : 0;
+      } else if (&native_legacy_direct_snapshot) {
+        native_legacy_direct_snapshot();
+      }
+    }
+    if (!snap_ok) flags |= KVM_FB_FLAG_SNAP_SKIPPED;
+    if (snap_ok || !g_kvm_fb_has_cache) {
+      uint16_t *pixels = (uint16_t *)(g_kvm_fb_buf + sizeof(struct kvm_fb_header));
+      if (kvm_downsample_bgrx_to_rgb565(
+              (const uint8_t *)(uintptr_t)native_gop_virtual,
+              (uint32_t)video.v_width, (uint32_t)video.v_height,
+              (uint32_t)video.v_rowBytes,
+              pixels, KVM_FB_DEFAULT_W, KVM_FB_DEFAULT_H) != 0) {
+        flags |= KVM_FB_FLAG_SNAP_SKIPPED;
+        snap_ok = 0;
+      }
+      g_kvm_fb_src_w = (uint16_t)video.v_width;
+      g_kvm_fb_src_h = (uint16_t)video.v_height;
+    }
+    g_kvm_fb_last_flags = flags;
+    if (snap_ok) g_kvm_fb_last_flip = flip_count;
+    g_kvm_fb_last_snap_ns = now_ns;
+    g_kvm_fb_has_cache = 1;
+  }
+
+  struct kvm_fb_header *hdr = (struct kvm_fb_header *)g_kvm_fb_buf;
+  hdr->magic = KVM_FB_MAGIC;
+  hdr->version = KVM_FB_VERSION;
+  hdr->flip_count = g_kvm_fb_last_flip;
+  hdr->width = KVM_FB_DEFAULT_W;
+  hdr->height = KVM_FB_DEFAULT_H;
+  hdr->format = KVM_FB_FMT_RGB565;
+  hdr->flags = g_kvm_fb_last_flags;
+  hdr->src_width = g_kvm_fb_src_w;
+  hdr->src_height = g_kvm_fb_src_h;
+  hdr->pixel_bytes = (uint32_t)pix_bytes;
+  hdr->reserved = 0u;
+
+  const int error = SYSCTL_OUT(req, g_kvm_fb_buf, full_bytes);
+  if (!error && req->oldptr != USER_ADDR_NULL) {
+    g_kvm_fb_delivered_flip = g_kvm_fb_last_flip;
+    g_kvm_fb_last_full_ns = now_ns;
+  }
+  IOLockUnlock(lock);
+  return error;
+}
+static const char d_fb_frame[] BDE_DC = "Root-only downsampled RGB565 framebuffer snapshot (SHFB header)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_fb_frame, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_fb_frame_sysctl, "S", d_fb_frame);
+
+static int unixnu_fb_frame_hd_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  IOLock *lock = kvm_fb_get_lock();
+  if (!lock) return ENOMEM;
+  IOLockLock(lock);
+
+  PE_Video video = {};
+  uint16_t flags = 0u;
+  const uint32_t flip_count = &native_legacy_direct ? native_legacy_direct[0] : 0u;
+  if (!(&native_gop_virtual && native_gop_virtual && !PE_current_console(&video) &&
+        video.v_depth == 32 && video.v_width >= 4 && video.v_height >= 4 &&
+        video.v_width <= 16384 && video.v_height <= 16384 &&
+        video.v_rowBytes >= video.v_width * 4)) {
+    struct kvm_fb_header hdr = {
+      .magic = KVM_FB_MAGIC,
+      .version = KVM_FB_VERSION,
+      .flip_count = flip_count,
+      .width = 0u,
+      .height = 0u,
+      .format = KVM_FB_FMT_RGB888,
+      .flags = KVM_FB_FLAG_NO_GOP,
+      .src_width = 0u,
+      .src_height = 0u,
+      .pixel_bytes = 0u,
+      .reserved = 0u,
+    };
+    IOLockUnlock(lock);
+    return SYSCTL_OUT(req, &hdr, sizeof hdr);
+  }
+  const uint32_t dst_w = (video.v_width >= KVM_FB_HD_W) ? KVM_FB_HD_W : (uint32_t)video.v_width;
+  const uint32_t dst_h = (video.v_height >= KVM_FB_HD_H) ? KVM_FB_HD_H : (uint32_t)video.v_height;
+  const size_t pix_bytes = (size_t)dst_w * dst_h * 3u;
+  const size_t full_bytes = sizeof(struct kvm_fb_header) + pix_bytes;
+
+  if (req->oldptr == USER_ADDR_NULL) {
+    IOLockUnlock(lock);
+    req->oldidx = full_bytes;
+    return 0;
+  }
+
+  uint8_t *buf = (uint8_t *)IOMallocAligned(full_bytes, PAGE_SIZE);
+  if (!buf) {
+    IOLockUnlock(lock);
+    return ENOMEM;
+  }
+  if (!flip_count) flags |= KVM_FB_FLAG_DIRECT_BOOT;
+  int snap_ok = 1;
+  if (flip_count) {
+    if (&native_legacy_direct_snapshot_ok) {
+      snap_ok = native_legacy_direct_snapshot_ok() ? 1 : 0;
+    } else if (&native_legacy_direct_snapshot) {
+      native_legacy_direct_snapshot();
+    }
+  }
+  if (!snap_ok) flags |= KVM_FB_FLAG_SNAP_SKIPPED;
+  if (kvm_downsample_bgrx_to_rgb888(
+          (const uint8_t *)(uintptr_t)native_gop_virtual,
+          (uint32_t)video.v_width, (uint32_t)video.v_height,
+          (uint32_t)video.v_rowBytes,
+          buf + sizeof(struct kvm_fb_header), dst_w, dst_h) != 0) {
+    IOLockUnlock(lock);
+    IOFreeAligned(buf, full_bytes);
+    return EIO;
+  }
+  IOLockUnlock(lock);
+
+  struct kvm_fb_header *hdr = (struct kvm_fb_header *)buf;
+  hdr->magic = KVM_FB_MAGIC;
+  hdr->version = KVM_FB_VERSION;
+  hdr->flip_count = flip_count;
+  hdr->width = (uint16_t)dst_w;
+  hdr->height = (uint16_t)dst_h;
+  hdr->format = KVM_FB_FMT_RGB888;
+  hdr->flags = flags;
+  hdr->src_width = (uint16_t)video.v_width;
+  hdr->src_height = (uint16_t)video.v_height;
+  hdr->pixel_bytes = (uint32_t)pix_bytes;
+  hdr->reserved = 0u;
+
+  const int error = SYSCTL_OUT(req, buf, full_bytes);
+  IOFreeAligned(buf, full_bytes);
+  return error;
+}
+static const char d_fb_frame_hd[] BDE_DC = "Root-only HD 1524x1016 RGB888 framebuffer snapshot (SHFB header)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_fb_frame_hd, CTLTYPE_OPAQUE | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_fb_frame_hd_sysctl, "S", d_fb_frame_hd);
+
+static int unixnu_input_touch_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  if (!req->newptr) {
+    uint32_t active = 0, auto_rel = 0;
+    if (&sheng_touch_inject_status) sheng_touch_inject_status(&active, &auto_rel);
+    char status[64];
+    const int n = snprintf(status, sizeof status, "active=%u auto_releases=%u", active, auto_rel);
+    return SYSCTL_OUT(req, status, n > 0 ? (size_t)n + 1u : 1u);
+  }
+  if (!&sheng_touch_inject) return ENOTSUP;
+  if (req->newlen == 0 || req->newlen >= 64) return EINVAL;
+  char buf[64];
+  memset(buf, 0, sizeof buf);
+  const int err = SYSCTL_IN(req, buf, req->newlen);
+  if (err) return err;
+  struct kvm_touch_event ev = {};
+  if (kvm_touch_decode_input(buf, req->newlen, &ev) != 0) return EINVAL;
+  const int rc = sheng_touch_inject(ev.action, ev.id, ev.x, ev.y);
+  if (rc == -22) return EINVAL;
+  if (rc == -12) return ENOMEM;
+  return rc ? EIO : 0;
+}
+static const char d_input_touch[] BDE_DC = "Root-only synthetic touch input (id 1..8, 3s auto-release)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_input_touch, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_input_touch_sysctl, "A", d_input_touch);
+
+static volatile uint32_t g_kvm_btn_busy;
+static struct kvm_button_event g_kvm_btn_pending;
+static void kvm_btn_thread(void *arg, wait_result_t wr) {
+  (void)arg; (void)wr;
+  const struct kvm_button_event ev = g_kvm_btn_pending;
+  if (&sheng_buttons_press) (void)sheng_buttons_press(ev.mask, ev.ms);
+  __atomic_store_n(&g_kvm_btn_busy, 0u, __ATOMIC_RELEASE);
+}
+
+static int unixnu_input_button_sysctl SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (kauth_cred_getuid(kauth_cred_get()) != 0) return EPERM;
+  if (!req->newptr) {
+    char status[32];
+    const int n = snprintf(status, sizeof status, "busy=%u", __atomic_load_n(&g_kvm_btn_busy, __ATOMIC_ACQUIRE));
+    return SYSCTL_OUT(req, status, n > 0 ? (size_t)n + 1u : 1u);
+  }
+  if (!&sheng_buttons_press) return ENOTSUP;
+  if (req->newlen == 0 || req->newlen >= 32) return EINVAL;
+  char buf[32];
+  memset(buf, 0, sizeof buf);
+  const int err = SYSCTL_IN(req, buf, req->newlen);
+  if (err) return err;
+  struct kvm_button_event ev = {};
+  if (kvm_button_decode_input(buf, req->newlen, &ev) != 0) return EINVAL;
+  uint32_t expected = 0u;
+  if (!__atomic_compare_exchange_n(&g_kvm_btn_busy, &expected, 1u, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+    return EBUSY;
+  }
+  g_kvm_btn_pending = ev;
+  thread_t t = NULL;
+  if (kernel_thread_start(kvm_btn_thread, NULL, &t) != KERN_SUCCESS) {
+    __atomic_store_n(&g_kvm_btn_busy, 0u, __ATOMIC_RELEASE);
+    return EAGAIN;
+  }
+  thread_deallocate(t);
+  return 0;
+}
+static const char d_input_button[] BDE_DC = "Root-only synthetic button press (power=2, vol+=4, vol-=8)";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_input_button, CTLTYPE_STRING | CTLFLAG_RW | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_input_button_sysctl, "A", d_input_button);
+
+// Read-only camera & pure-kernel Virtual UVC 1.1 status (QcomCameraDarwin + ShengVirtualUvc).
+// Read with `sysctl -n kern.unixnu_cam_diag`.
+extern volatile int32_t native_camera_stats[16] __attribute__((weak_import));
+extern size_t sheng_uvc_report(char *dst, size_t cap) __attribute__((weak_import));
+static int unixnu_cam_diag SYSCTL_HANDLER_ARGS {
+#pragma unused(oidp, arg1, arg2)
+  if (!&native_camera_stats && !&sheng_uvc_report) return ENOENT;
+  char text[512];
+  size_t len = 0;
+  if (&native_camera_stats) {
+    const int n = snprintf(
+        text, sizeof text,
+        "cam: st=%d rpmh=0x%x smmu_cb=%d cci0=0x%x "
+        "rear=%d(id=0x%x err=%d frames=%d isr=%d) "
+        "front=%d(id=0x%x err=%d frames=%d isr=%d) "
+        "depth=%d(id=0x%x)\n",
+        (int)native_camera_stats[0], (unsigned)native_camera_stats[1],
+        (int)native_camera_stats[14], (unsigned)native_camera_stats[15],
+        (int)native_camera_stats[2], (unsigned)native_camera_stats[3],
+        (int)native_camera_stats[4], (int)native_camera_stats[10], (int)native_camera_stats[12],
+        (int)native_camera_stats[5], (unsigned)native_camera_stats[6],
+        (int)native_camera_stats[7], (int)native_camera_stats[11], (int)native_camera_stats[13],
+        (int)native_camera_stats[8], (unsigned)native_camera_stats[9]);
+    if (n > 0) len = (size_t)n < sizeof text ? (size_t)n : sizeof text - 1u;
+  }
+  if (&sheng_uvc_report && len + 1u < sizeof text) {
+    len += sheng_uvc_report(text + len, sizeof text - len);
+  }
+  return SYSCTL_OUT(req, text, len);
+}
+static const char d_cam_diag[] BDE_DC = "SM8550 QcomCamera and pure-kernel Virtual UVC 1.1 status";
+SYSCTL_PROC(_kern, OID_AUTO, unixnu_cam_diag, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, NULL, 0,
+            unixnu_cam_diag, "A", d_cam_diag);

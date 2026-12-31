@@ -44,41 +44,15 @@ static inline uint8_t sheng_ktz8866_bl_en_value(uint8_t initial_reg, int enable)
 #define SHENG_DISP_MDSS_SIZE            UINT64_C(0x1000)
 #define SHENG_DISP_MDP_BASE             UINT64_C(0x0ae01000)
 #define SHENG_DISP_MDP_SIZE             UINT64_C(0x8f000)
-#define SHENG_DISP_CTL0_OFF             0x15000u
-#define SHENG_DISP_CTL_FLUSH            0x018u
-#define SHENG_DISP_CTL_START            0x01cu
-#define SHENG_DISP_CTL_MERGE_3D_ACTIVE  0x0e4u
-#define SHENG_DISP_CTL_DSC_ACTIVE       0x0e8u
-#define SHENG_DISP_CTL_INTF_ACTIVE      0x0f4u
-#define SHENG_DISP_CTL_FETCH_ACTIVE     0x0fcu
-#define SHENG_DISP_CTL_INTF_FLUSH       0x110u
-#define SHENG_DISP_CTL_PERIPH_FLUSH     0x128u
-#define SHENG_DISP_CTL_INTF_MASTER      0x134u
-#define SHENG_DISP_CTL_FLUSH_CTL        (1u << 17)
-#define SHENG_DISP_CTL_FLUSH_PERIPH     (1u << 30)
-#define SHENG_DISP_CTL_FLUSH_INTF       (1u << 31)
-#define SHENG_DISP_CTL_INTF_1_2_MASK    ((1u << 1) | (1u << 2))
 #define SHENG_DISP_INTF1_OFF            0x35000u
 #define SHENG_DISP_INTF2_OFF            0x36000u
 #define SHENG_DISP_INTF_TIMING_EN       0x000u
 #define SHENG_DISP_INTF_CONFIG          0x004u
 #define SHENG_DISP_INTF_HSYNC_CTL       0x008u
 #define SHENG_DISP_INTF_VSYNC_PERIOD_F0 0x00cu
-#define SHENG_DISP_INTF_VSYNC_PW_F0     0x014u
-#define SHENG_DISP_INTF_DISP_VSTART_F0  0x01cu
-#define SHENG_DISP_INTF_DISP_VEND_F0    0x024u
-#define SHENG_DISP_INTF_ACT_VSTART_F0   0x02cu
-#define SHENG_DISP_INTF_ACT_VEND_F0     0x034u
-#define SHENG_DISP_INTF_DISP_HCTL       0x03cu
-#define SHENG_DISP_INTF_ACT_HCTL        0x040u
-#define SHENG_DISP_INTF_CONFIG2         0x060u
-#define SHENG_DISP_INTF_DISP_DATA_HCTL  0x064u
-#define SHENG_DISP_INTF_SPLIT_LINK      0x080u
 #define SHENG_DISP_INTF_COUNT_EN        0x0a8u
 #define SHENG_DISP_INTF_FRAME_COUNT     0x0acu
 #define SHENG_DISP_INTF_LINE_COUNT      0x0b0u
-#define SHENG_DISP_INTF_PROG_FETCH_START 0x170u
-#define SHENG_DISP_INTF_PROG_ROT_START   0x174u
 #define SHENG_DISP_INTF_STATUS          0x26cu
 #define SHENG_DISP_INTF_STATUS_ACTIVE   0x00000001u
 
@@ -118,10 +92,6 @@ static inline int sheng_disp_dma_pa_valid(uint64_t pa, uint64_t bytes)
 #define SHENG_DSI_XML_CTRL              0x000u
 #define SHENG_DSI_XML_STATUS0           0x004u
 #define SHENG_DSI_XML_VID_CFG0          0x00cu
-#define SHENG_DSI_XML_ACTIVE_H          0x020u
-#define SHENG_DSI_XML_ACTIVE_V          0x024u
-#define SHENG_DSI_XML_TOTAL             0x028u
-#define SHENG_DSI_XML_ACTIVE_HSYNC      0x02cu
 #define SHENG_DSI_XML_CMD_DMA_CTRL      0x038u
 #define SHENG_DSI_XML_DMA_BASE          0x044u
 #define SHENG_DSI_XML_DMA_LEN           0x048u
@@ -218,130 +188,6 @@ static inline uint32_t sheng_dsi_pack_dcs_short_u32(
     uint8_t b[4];
     sheng_dsi_pack_dcs_short(vc, cmd, has_param, param, last_pkt, b);
     return (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
-}
-
-// ---- NT36532E Dynamic Refresh Rate (120 / 144 / 90 Hz via Dynamic HFP + DCS FF/B2/B3) ----
-// Verified against official Xiaomi DTBO (n81a_36_02_0a_duledsi_dsc_vid) and UEFI XML:
-// Link bit clock (1190090000 Hz), PHY timings, DSC 1.1 (508 compressed active px/link),
-// HBP=46, HSW=2, VBP=138, VFP=26, VSW=2 (Vtotal=2198) are identical across all rates;
-// only HFP (196 @ 120 Hz -> 71 @ 144 Hz -> 447 @ 90 Hz) and DCS (FF 10, B2, B3) change.
-#define SHENG_NT36532E_HTOT_120         752u
-#define SHENG_NT36532E_HTOT_144         627u
-#define SHENG_NT36532E_HTOT_90          1003u
-
-struct sheng_disp_timing_regs {
-    uint32_t intf_hsync;
-    uint32_t intf_vsync_period;
-    uint32_t intf_vsync_pw;
-    uint32_t intf_disp_vstart;
-    uint32_t intf_disp_vend;
-    uint32_t intf_act_vstart;
-    uint32_t intf_act_vend;
-    uint32_t intf_disp_hctl;
-    uint32_t intf_config;
-    uint32_t intf_prog_fetch;
-    uint32_t intf_prog_rot;
-    uint32_t dsi_total;
-};
-
-struct sheng_disp_dcs_rate_cmd {
-    uint8_t b2;
-    uint8_t b3;
-    uint32_t htot_ref;
-};
-
-static inline int sheng_disp_rate_params(uint32_t hz, struct sheng_disp_dcs_rate_cmd *out)
-{
-    if (!out) return 0;
-    if (hz == 120u) { out->b2 = 0x91u; out->b3 = 0x40u; out->htot_ref = SHENG_NT36532E_HTOT_120; return 1; }
-    if (hz == 144u) { out->b2 = 0x00u; out->b3 = 0x00u; out->htot_ref = SHENG_NT36532E_HTOT_144; return 1; }
-    if (hz == 90u)  { out->b2 = 0x00u; out->b3 = 0x80u; out->htot_ref = SHENG_NT36532E_HTOT_90;  return 1; }
-    return 0;
-}
-
-static inline uint32_t sheng_disp_scale_htot(uint32_t base_htot, uint32_t target_ref)
-{
-    if (base_htot == 0u) return 0u;
-    if (target_ref == SHENG_NT36532E_HTOT_120) return base_htot;
-    return (uint32_t)(((uint64_t)base_htot * (uint64_t)target_ref + (SHENG_NT36532E_HTOT_120 / 2u)) /
-                      SHENG_NT36532E_HTOT_120);
-}
-
-static inline uint32_t sheng_disp_scale_vend(
-    uint32_t base_vend, uint32_t old_htot, uint32_t new_htot, uint32_t h_end)
-{
-    if (base_vend == 0u || old_htot == 0u || new_htot == 0u) return 0u;
-    if (old_htot == new_htot) return base_vend;
-    if (((base_vend + 1u) % old_htot) == 0u) {
-        const uint32_t lines = (base_vend + 1u) / old_htot;
-        return lines * new_htot - 1u;
-    }
-    const uint32_t old_hfp = (old_htot > h_end + 1u) ? (old_htot - (h_end + 1u)) : 0u;
-    const uint32_t new_hfp = (new_htot > h_end + 1u) ? (new_htot - (h_end + 1u)) : 0u;
-    if (((base_vend + 1u + old_hfp) % old_htot) == 0u) {
-        const uint32_t lines = (base_vend + 1u + old_hfp) / old_htot;
-        return lines * new_htot - new_hfp - 1u;
-    }
-    const uint32_t lines = (base_vend + 1u) / old_htot;
-    const uint32_t rem = (base_vend + 1u) % old_htot;
-    const uint32_t scaled_rem = rem < new_htot ? rem : (new_htot - 1u);
-    return lines * new_htot + scaled_rem - 1u;
-}
-
-static inline int sheng_disp_compute_timing_for_hz(
-    const struct sheng_disp_timing_regs *base_120,
-    uint32_t hz,
-    struct sheng_disp_timing_regs *out)
-{
-    struct sheng_disp_dcs_rate_cmd p;
-    if (!base_120 || !out || !sheng_disp_rate_params(hz, &p)) return 0;
-    const uint32_t old_htot = base_120->intf_hsync >> 16;
-    const uint32_t h_sw = base_120->intf_hsync & 0xffffu;
-    if (old_htot == 0u || (base_120->intf_vsync_period % old_htot) != 0u) return 0;
-    const uint32_t v_tot = base_120->intf_vsync_period / old_htot;
-    if (v_tot == 0u) return 0;
-    const uint32_t new_htot = sheng_disp_scale_htot(old_htot, p.htot_ref);
-    const uint32_t h_end = base_120->intf_disp_hctl >> 16;
-    if (new_htot <= h_end + 1u || new_htot > 0xffffu) return 0;
-
-    const uint32_t v_sw_lines = base_120->intf_vsync_pw / old_htot;
-    const uint32_t v_sw_rem = base_120->intf_vsync_pw % old_htot;
-    const uint32_t vs_lines = base_120->intf_disp_vstart / old_htot;
-    const uint32_t vs_rem = base_120->intf_disp_vstart % old_htot;
-
-    *out = *base_120;
-    out->intf_hsync = (new_htot << 16) | h_sw;
-    out->intf_vsync_period = v_tot * new_htot;
-    out->intf_vsync_pw = v_sw_lines * new_htot + v_sw_rem;
-    out->intf_disp_vstart = vs_lines * new_htot + vs_rem;
-    out->intf_disp_vend = sheng_disp_scale_vend(base_120->intf_disp_vend, old_htot, new_htot, h_end);
-    if (base_120->intf_act_vstart != 0u) {
-        out->intf_act_vstart = (base_120->intf_act_vstart / old_htot) * new_htot +
-                               (base_120->intf_act_vstart % old_htot);
-    }
-    if (base_120->intf_act_vend != 0u) {
-        out->intf_act_vend = sheng_disp_scale_vend(base_120->intf_act_vend, old_htot, new_htot, h_end);
-    }
-    if (base_120->intf_prog_fetch != 0u) {
-        const uint32_t pf_lines = base_120->intf_prog_fetch / old_htot;
-        const uint32_t pf_rem = base_120->intf_prog_fetch % old_htot;
-        uint32_t scaled = pf_lines * new_htot + (pf_rem < new_htot ? pf_rem : (new_htot - 1u));
-        if (scaled >= out->intf_vsync_period) scaled = out->intf_vsync_period - 1u;
-        out->intf_prog_fetch = scaled;
-    }
-    if (base_120->intf_prog_rot != 0u) {
-        const uint32_t pr_lines = base_120->intf_prog_rot / old_htot;
-        const uint32_t pr_rem = base_120->intf_prog_rot % old_htot;
-        uint32_t scaled = pr_lines * new_htot + (pr_rem < new_htot ? pr_rem : (new_htot - 1u));
-        if (scaled >= out->intf_vsync_period) scaled = out->intf_vsync_period - 1u;
-        out->intf_prog_rot = scaled;
-    }
-
-    const uint32_t old_dsi_htot = (base_120->dsi_total & 0xffffu) + 1u;
-    const uint32_t new_dsi_htot = sheng_disp_scale_htot(old_dsi_htot, p.htot_ref);
-    if (new_dsi_htot == 0u || new_dsi_htot > 0x10000u) return 0;
-    out->dsi_total = (base_120->dsi_total & 0xffff0000u) | ((new_dsi_htot - 1u) & 0xffffu);
-    return 1;
 }
 
 // ---- SM8550 DISP_CC (dispcc-sm8550.c @ 42f3b40c) ----
@@ -674,20 +520,28 @@ static inline unsigned sheng_disp_standby_format_row(
     return (size_t)n >= cap ? (unsigned)(cap - 1u) : (unsigned)n;
 }
 
+static inline int sheng_disp_mmio_ready_state(uint32_t state, int in_system_sleep,
+                                              int clocks_gated, uint32_t audit_mmio_ready)
+{
+    if (in_system_sleep || clocks_gated || !audit_mmio_ready) return 0;
+    return (state == SHENG_DISP_STATE_AWAKE || state == SHENG_DISP_STATE_FAULTED) ? 1 : 0;
+}
+
 void sheng_display_standby_probe(void) __attribute__((weak_import));
 unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) __attribute__((weak_import));
 int sheng_display_standby_control(int set, int value) __attribute__((weak_import));
 void sheng_display_standby_notify(bool off) __attribute__((weak_import));
 bool sheng_display_standby_wait_awake(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_ready(void) __attribute__((weak_import));
+bool sheng_display_standby_clocks_gated(void) __attribute__((weak_import));
+bool sheng_display_standby_mmio_enter(void) __attribute__((weak_import));
+void sheng_display_standby_mmio_exit(void) __attribute__((weak_import));
 void sheng_display_standby_sleep_quiesce(void) __attribute__((weak_import));
 void sheng_display_standby_wake_async(void) __attribute__((weak_import));
 void sheng_touch_post_display_wake(void) __attribute__((weak_import));
 int sheng_dpu_vblank_register(void (*cb)(void *), void *ctx) __attribute__((weak_import));
 void sheng_dpu_vblank_arm(bool enable) __attribute__((weak_import));
 uint64_t sheng_dpu_vblank_last_abs(void) __attribute__((weak_import));
-int sheng_display_set_refresh_rate(uint32_t hz) __attribute__((weak_import));
-uint32_t sheng_display_get_refresh_rate(void) __attribute__((weak_import));
-unsigned sheng_display_timing_info(char *buf, unsigned size) __attribute__((weak_import));
 
 #ifdef __cplusplus
 }

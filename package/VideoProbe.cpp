@@ -237,34 +237,19 @@ bool vote()
         if (!qcom_cmd_db_find(db, kCmdDbSize, "MM1", &mm1)) native_video_stats[14] |= 4;
         ok = native_video_stats[14] == 7;
         AppsSmmuLock guard;
-        if (!guard.ready()) ok = false;
-        auto tcsDone = [&](unsigned tcs) -> bool {
-            const uint32_t tcsBit = 1u << tcs;
-            if (rd(v.rsc, kRscTcs + layout.irq_status) & tcsBit) return true;
-            const uint32_t base = layout.tcs_stride * tcs;
-            if (!(rd(v.rsc, kRscTcs + base + layout.status) & 1u)) return false;
-            return (rd(v.rsc, kRscTcs + base + layout.cmd_data + 4u) & (1u << 16)) != 0;
-        };
-        auto send = [&](uint32_t address, uint32_t value) -> bool {
-            if (!ok) return false;
+        auto send = [&](uint32_t address, uint32_t value) {
             QcomRpmhWrite writes[16];
             const unsigned n = qcom_rpmh_active_request(&layout, kOwnedTcs, &address, &value, 1, writes, 16);
-            if (!n) {ok = false; return false;}
             for (unsigned i = 0; i < n; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            bool done = false;
-            for (unsigned i = 0; i < 100 && !done; ++i) {
-                done = tcsDone(kOwnedTcs);
-                if (!done) IOSleep(1);
-            }
-            if (!done) {ok = false; return false;}
+            IOSleep(2);
             const unsigned m = qcom_rpmh_finish(&layout, kOwnedTcs, writes, 16);
             for (unsigned i = 0; i < m; ++i) wr(v.rsc, kRscTcs + writes[i].offset, writes[i].value);
-            return true;
         };
         if (ok) {
+            send(mxc.address, mxcLevel);
+            send(mmcx.address, mmcxLevel);
             // bcm_mm1 has an enable mask: BCM_TCS_CMD(commit, valid, vote_x 0, vote_y enable_mask 1)
-            (void)(send(mxc.address, mxcLevel) && send(mmcx.address, mmcxLevel) &&
-                   send(mm1.address, 1u << 30 | 1u << 29 | 1u));
+            send(mm1.address, 1u << 30 | 1u << 29 | 1u);
         }
     }
     unmap(dbw);

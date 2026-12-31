@@ -1,0 +1,431 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+  <title>sheng 无人值守控制台</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <div id="login-overlay" class="overlay hidden" aria-modal="true" role="dialog">
+    <form id="login-form" class="card login-card">
+      <h1>sheng 无人值守控制台</h1>
+      <p class="muted">Tailscale 内网专用 · 仅限授权 Token 访问</p>
+      <label class="field-label" for="token-input">访问令牌（Token）</label>
+      <input id="token-input" type="password" autocomplete="current-password" placeholder="粘贴 ~/.config/unixnu-console/token" required>
+      <div id="login-error" class="error-text hidden"></div>
+      <button type="submit" class="btn btn-primary btn-block">登录控制台</button>
+    </form>
+  </div>
+
+  <div id="confirm-overlay" class="overlay hidden" aria-modal="true" role="dialog">
+    <div class="card confirm-card">
+      <h2 id="confirm-title">确认操作</h2>
+      <p id="confirm-body" class="muted"></p>
+      <pre id="confirm-detail" class="code-box hidden"></pre>
+      <div class="row-gap end">
+        <button id="confirm-cancel" type="button" class="btn">取消</button>
+        <button id="confirm-ok" type="button" class="btn btn-danger">确认执行</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="prompt-overlay" class="overlay hidden" aria-modal="true" role="dialog">
+    <form id="prompt-form" class="card confirm-card">
+      <h2 id="prompt-title">输入信息</h2>
+      <p id="prompt-body" class="muted"></p>
+      <input id="prompt-input" type="text" class="full-input" autocomplete="off">
+      <div class="row-gap end">
+        <button id="prompt-cancel" type="button" class="btn">取消</button>
+        <button id="prompt-ok" type="submit" class="btn btn-primary">确定</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-title">sheng 控制台</div>
+        <div class="brand-sub">iPadOS 27.3.1 · 24C101</div>
+      </div>
+      <nav class="nav-list" id="sidebar-nav">
+        <button class="nav-btn active" data-tab="images">总览与刷机</button>
+        <button class="nav-btn" data-tab="kvm">远程画面 (KVM)</button>
+        <button class="nav-btn" data-tab="logs">实时日志</button>
+        <button class="nav-btn" data-tab="diag">诊断与控制</button>
+        <button class="nav-btn" data-tab="build">构建与测试</button>
+        <button class="nav-btn" data-tab="docs">项目追踪</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="safety-note">硬安全闸门：仅刷 <code>boot_b</code> · 禁触 <code>slot_a</code> / <code>dtbo_b</code></div>
+        <button id="btn-logout" type="button" class="btn btn-ghost btn-sm btn-block">退出登录</button>
+      </div>
+    </aside>
+
+    <main class="main-area">
+      <header class="topbar">
+        <div class="status-strip">
+          <span id="state-badge" class="badge badge-offline">OFFLINE</span>
+          <span id="chip-sse" class="chip chip-sse-wait"><span class="dot"></span>SSE 连接中</span>
+          <span id="chip-serial" class="chip">serial: -</span>
+          <span id="chip-slot" class="chip">slot: -</span>
+          <span id="chip-usbmux" class="chip">usbmux: -</span>
+          <span id="chip-uefilog" class="chip">UEFI日志: 关</span>
+          <span id="chip-job" class="chip chip-job hidden">任务中</span>
+        </div>
+        <div class="quick-bar">
+          <button type="button" class="btn btn-sm" id="btn-refresh-status">刷新状态</button>
+          <button type="button" class="btn btn-sm" id="btn-uefi-ping">UEFI PING</button>
+          <button type="button" class="btn btn-sm btn-warn" id="btn-uefi-fb">UEFI→FB</button>
+          <button type="button" class="btn btn-sm btn-warn" id="btn-ipad-fb">iPadOS→FB</button>
+          <button type="button" class="btn btn-sm" id="btn-clear-sdam">清标志</button>
+          <button type="button" class="btn btn-sm" id="btn-usbmux-toggle">usbmux</button>
+          <button type="button" class="btn btn-sm btn-danger" id="btn-rollback-kg">回滚KG</button>
+        </div>
+      </header>
+
+      <div class="content">
+        <!-- Tab 1: Images & Safe Flash -->
+        <section id="tab-images" class="tab-panel active">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>设备实时状态</h2>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-quick-health">一键健康巡检</button>
+                  <span id="status-ts" class="muted small">-</span>
+                </div>
+              </div>
+              <div id="device-detail" class="kv-grid"></div>
+              <div id="health-strip" class="health-strip hidden"></div>
+              <div class="usb-list" id="usb-list"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>无人值守闭环操作</h2>
+                <span class="badge badge-info">Tailnet :8787</span>
+              </div>
+              <div class="stack-gap">
+                <div class="action-row">
+                  <div>
+                    <div class="bold">刷入 boot_b 并监控回退</div>
+                    <div class="muted small">调用 run-sheng-unattended.sh (BOOT_MODE=flash-boot-b, UEFI_LOG=1, NO_REPACK=1)</div>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-flash-watch-latest">执行</button>
+                </div>
+                <div class="action-row">
+                  <div>
+                    <div class="bold">完整无人值守回归（含 BootLog 回读）</div>
+                    <div class="muted small">自动注入 autoreset 与 build-tag，回读 linux-log.img 校验日志新鲜度</div>
+                  </div>
+                  <button type="button" class="btn btn-sm btn-warn" id="btn-unattended-cycle">配置运行</button>
+                </div>
+                <div class="action-row">
+                  <div>
+                    <div class="bold">仅采集上一轮 Linux BootLog</div>
+                    <div class="muted small">仅允许 <code>fastboot boot *linux-log*.img</code>（严禁刷入 boot_b）</div>
+                  </div>
+                  <button type="button" class="btn btn-sm" id="btn-collect-linux-log">采集日志</button>
+                </div>
+                <div class="inline-form">
+                  <label class="small muted">autoreset(秒)
+                    <input id="cycle-autoreset" type="number" min="60" max="600" value="180">
+                  </label>
+                  <label class="small muted">wait(秒)
+                    <input id="cycle-wait" type="number" min="180" max="1200" value="420">
+                  </label>
+                  <label class="small muted grow">extra kernel args
+                    <input id="cycle-extra" type="text" placeholder="可选，如 diag=1">
+                  </label>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>镜像仓库与 Known-Good 回滚</h2>
+              <div class="row-gap">
+                <input id="image-search" type="search" placeholder="筛选镜像名 / 备注..." style="min-width:180px">
+                <button type="button" class="btn btn-sm" id="btn-refresh-images">刷新镜像</button>
+              </div>
+            </div>
+            <div id="images-list" class="image-grid"></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>Linux BootLog 读取器（仅限 fastboot boot）</h2>
+            </div>
+            <div id="readers-list" class="image-grid"></div>
+          </div>
+        </section>
+
+        <!-- Tab KVM: Live Screen & Remote Input -->
+        <section id="tab-kvm" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <h2>内核级 KVM 远程画面与操作（root-only）</h2>
+              <div class="row-gap">
+                <span id="kvm-status-chip" class="chip">未启动</span>
+                <span id="kvm-fps-chip" class="chip">0 fps · 0 KB/s</span>
+                <span id="kvm-flip-chip" class="chip">flip: -</span>
+              </div>
+            </div>
+            <div class="log-toolbar">
+              <button type="button" class="btn btn-sm btn-primary" id="btn-kvm-start">开始投屏</button>
+              <button type="button" class="btn btn-sm" id="btn-kvm-stop">停止</button>
+              <button type="button" class="btn btn-sm" id="btn-kvm-once">抓一帧</button>
+              <button type="button" class="btn btn-sm btn-ok" id="btn-kvm-hd">高清截图 (1524×1016)</button>
+              <button type="button" class="btn btn-sm" id="btn-kvm-fullscreen">全屏</button>
+              <label class="small muted">方向
+                <select id="kvm-rotation">
+                  <option value="0">0° 横屏</option>
+                  <option value="90">90° 竖屏</option>
+                  <option value="180">180° 倒置</option>
+                  <option value="270">270° 竖屏</option>
+                </select>
+              </label>
+              <label class="small muted">目标间隔
+                <select id="kvm-interval">
+                  <option value="120">~8 fps (120ms)</option>
+                  <option value="150">~6.6 fps (150ms)</option>
+                  <option value="250" selected>~4 fps (250ms)</option>
+                  <option value="500">~2 fps (500ms)</option>
+                  <option value="1000">1 fps (省流量)</option>
+                </select>
+              </label>
+              <label class="check-label"><input type="checkbox" id="kvm-input-enable" checked> 允许点按/拖动</label>
+            </div>
+            <div id="kvm-error" class="alert-banner hidden"></div>
+            <div class="kvm-stage" id="kvm-stage">
+              <div class="kvm-canvas-wrap">
+                <canvas id="kvm-canvas" width="762" height="508"></canvas>
+                <div id="kvm-ripple" class="kvm-ripple hidden"></div>
+              </div>
+            </div>
+            <div class="kvm-bar">
+              <button type="button" class="btn btn-sm" data-kvm-btn="power" data-kvm-ms="420">电源键 (420ms)</button>
+              <button type="button" class="btn btn-sm" data-kvm-btn="power" data-kvm-ms="150">电源短按</button>
+              <button type="button" class="btn btn-sm" data-kvm-btn="volup" data-kvm-ms="120">音量+</button>
+              <button type="button" class="btn btn-sm" data-kvm-btn="voldown" data-kvm-ms="120">音量-</button>
+              <button type="button" class="btn btn-sm btn-primary" data-kvm-gesture="home">上滑回桌面</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="app_switcher">多任务</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="control_center">控制中心</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="notifications">通知中心</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="swipe_left">左滑</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="swipe_right">右滑</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="scroll_up">上滚</button>
+              <button type="button" class="btn btn-sm" data-kvm-gesture="scroll_down">下滚</button>
+              <button type="button" class="btn btn-sm btn-danger" id="btn-kvm-release-all">释放所有触点</button>
+            </div>
+            <div class="muted small" style="margin-top:8px">
+              仅在 iPadOS/XNU 在线时可用；支持 <code>flip_count</code> 静止帧去重、触控滑动队列合并防并发风暴与 3 s 防粘连。快捷键：<code>Space</code> 抓帧 · <code>H</code> 回桌面 · <code>F</code> 全屏 · <code>Esc</code> 释放触点。
+            </div>
+          </div>
+        </section>
+
+        <!-- Tab 2: Live Logs -->
+        <section id="tab-logs" class="tab-panel">
+          <div class="card">
+            <div class="subtab-bar" id="log-subtabs">
+              <button class="subtab active" data-log="uefi">UEFI USB 实时日志</button>
+              <button class="subtab" data-log="wifi">Wi-Fi 环日志 (512 行)</button>
+              <button class="subtab" data-log="linux">Linux BootLog</button>
+              <button class="subtab" data-log="prev">上一轮内核日志</button>
+              <button class="subtab" data-log="job">任务实时输出</button>
+              <button class="subtab" data-log="audit">操作审计</button>
+            </div>
+
+            <div class="log-toolbar">
+              <input id="log-filter" type="search" placeholder="宿主机过滤关键词（支持高亮 panic/error/scan type/kEvScanDone/NVT_REBUILD_HEAL）">
+              <label class="check-label"><input type="checkbox" id="log-only-err"> 仅看异常/警告</label>
+              <label class="check-label"><input type="checkbox" id="log-pause"> 暂停滚动</label>
+              <button type="button" class="btn btn-sm" id="btn-uefi-log-start">启动 UEFI 抓包</button>
+              <button type="button" class="btn btn-sm" id="btn-uefi-log-stop">停止抓包</button>
+              <button type="button" class="btn btn-sm" id="btn-log-refresh">拉取最新</button>
+              <button type="button" class="btn btn-sm" id="btn-log-copy">复制</button>
+              <button type="button" class="btn btn-sm" id="btn-log-download">下载当前</button>
+              <button type="button" class="btn btn-sm" id="btn-log-clear">清屏</button>
+            </div>
+
+            <div id="log-meta-bar" class="muted small"></div>
+            <div id="linux-log-picker" class="picker-bar hidden"></div>
+            <div id="log-viewer" class="log-viewer"></div>
+          </div>
+        </section>
+
+        <!-- Tab 3: Diagnostics & Controls -->
+        <section id="tab-diag" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <h2>XnuSU 零注入内核隐身与模块控制台</h2>
+              <div class="row-gap">
+                <span id="xnusu-state-chip" class="chip">未拉取</span>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-xnusu-refresh">刷新 XnuSU</button>
+              </div>
+            </div>
+            <div id="xnusu-metrics" class="chip-wrap"></div>
+            <div class="xnusu-grid" style="margin-top:10px">
+              <div class="subpanel">
+                <div class="bold small" style="margin-bottom:6px">硬件伪装 (hw-spoof)</div>
+                <div class="row-gap">
+                  <select id="xnusu-hw-preset" style="min-height:32px;font-size:12px">
+                    <option value="ipad17_3_m5">iPad Pro 13" M5 (本机推荐)</option>
+                    <option value="ipad17_1_m5">iPad Pro 11" M5</option>
+                    <option value="ipad16_5_m4">iPad Pro 13" M4</option>
+                    <option value="ipad16_3_m4">iPad Pro 11" M4</option>
+                    <option value="ipad14_5_m2">iPad Pro 12.9" M2</option>
+                    <option value="ipad14_3_m2">iPad Pro 11" M2</option>
+                    <option value="iphone17_1_a18p">iPhone 16 Pro (A18 Pro)</option>
+                    <option value="iphone17_2_a18p">iPhone 16 Pro Max (A18 Pro)</option>
+                  </select>
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-xnusu-hw-preset">应用预设</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="hw-spoof:clock-on">开时钟同步</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="hw-spoof:clock-off">关时钟同步</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="hw-spoof:reset">重置</button>
+                </div>
+                <pre id="xnusu-hw-out" class="code-box small">点击「刷新 XnuSU」拉取状态</pre>
+              </div>
+              <div class="subpanel">
+                <div class="bold small" style="margin-bottom:6px">Root 隐藏 (root-hide) &amp; 端口隐藏 (port-hide)</div>
+                <div class="row-gap">
+                  <button type="button" class="btn btn-sm btn-primary" data-xnusu="root-hide:mode:all-third-party">全部第三方</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:mode:denylist">DenyList</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:hosts-on">遮蔽 hosts</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:hosts-off">恢复 hosts</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="root-hide:reset">重置 RH</button>
+                  <button type="button" class="btn btn-sm" data-xnusu="port-hide:sync">同步端口</button>
+                </div>
+                <pre id="xnusu-rh-out" class="code-box small">点击「刷新 XnuSU」拉取状态</pre>
+              </div>
+            </div>
+            <div id="xnusu-modules" class="chip-wrap" style="margin-top:10px"></div>
+          </div>
+
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>触控 40×60 实时热力图</h2>
+                <div class="row-gap">
+                  <label class="check-label"><input type="checkbox" id="touch-auto"> 5s 刷新</label>
+                  <button type="button" class="btn btn-sm btn-primary" id="btn-touch-refresh">读取触控</button>
+                </div>
+              </div>
+              <div id="touch-poison-banner" class="alert-banner hidden">
+                检测到疑似负向基线污染（under300 ≥ 110 且 over300 &lt; 70）！FIX-01 应在连续约 1800 帧后自动触发 NVT_REBUILD_HEAL。
+              </div>
+              <div id="touch-metrics" class="chip-wrap"></div>
+              <div class="heatmap-wrap">
+                <canvas id="touch-canvas" width="600" height="400"></canvas>
+                <div id="touch-hover" class="muted small">点击或悬停格子查看 (row, col, delta) · 蓝=负偏 / 红=正偏</div>
+              </div>
+            </div>
+
+            <div class="card">
+              <div class="card-head">
+                <h2>Wi-Fi 健康视图</h2>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-wifi-refresh">读取 Wi-Fi</button>
+              </div>
+              <div id="wifi-metrics" class="chip-wrap"></div>
+              <pre id="wifi-notes" class="code-box small">点击「读取 Wi-Fi」拉取 kern.unixnu_wifi_diag</pre>
+
+              <div class="divider"></div>
+              <h3>受限 unixnu-sh 单命令框</h3>
+              <p class="muted small">注意：unixnu-sh 不支持管道、grep、awk、dmesg；请在下方筛选框进行宿主机过滤。</p>
+              <div id="shell-presets" class="chip-wrap"></div>
+              <div class="stack-gap">
+                <input id="shell-cmd" type="text" placeholder="如：ifconfig en0">
+                <div class="row-gap">
+                  <input id="shell-filter" type="text" placeholder="宿主机过滤关键词（可选）" class="grow">
+                  <button type="button" class="btn btn-primary btn-sm" id="btn-shell-run">执行</button>
+                </div>
+              </div>
+              <pre id="shell-output" class="code-box small"></pre>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>全量内核 sysctl 控制（自动源自 features.toml）</h2>
+              <div class="row-gap">
+                <input id="sysctl-search" type="search" placeholder="筛选 sysctl 名称或说明..." style="min-width:200px">
+                <button type="button" class="btn btn-sm btn-primary" id="btn-sysctl-batch">批量读取本组</button>
+                <button type="button" class="btn btn-sm" id="btn-reload-features">重载注册表</button>
+              </div>
+            </div>
+            <div id="sysctl-group-bar" class="subtab-bar"></div>
+            <div id="sysctl-grid" class="sysctl-grid"></div>
+          </div>
+        </section>
+
+        <!-- Tab 4: Builds & Tests -->
+        <section id="tab-build" class="tab-panel">
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head">
+                <h2>构建与重打包</h2>
+                <span class="badge badge-info">全局互斥锁</span>
+              </div>
+              <div id="builds-list" class="stack-gap"></div>
+            </div>
+            <div class="card">
+              <div class="card-head">
+                <h2>宿主机测试套件</h2>
+                <button type="button" class="btn btn-sm btn-primary" id="btn-run-wifi-all">运行全部 7 项 Wi-Fi 测试</button>
+              </div>
+              <div id="tests-list" class="test-grid"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head">
+              <h2>任务历史与当前锁</h2>
+              <div class="row-gap">
+                <button type="button" class="btn btn-sm btn-danger" id="btn-cancel-job">中止当前任务</button>
+                <button type="button" class="btn btn-sm" id="btn-refresh-jobs">刷新列表</button>
+              </div>
+            </div>
+            <div id="jobs-table" class="table-wrap"></div>
+            <pre id="job-log-preview" class="code-box small hidden"></pre>
+          </div>
+        </section>
+
+        <!-- Tab 5: Docs & Tracking -->
+        <section id="tab-docs" class="tab-panel">
+          <div class="card">
+            <div class="card-head">
+              <h2>仓库变更摘要 (git status)</h2>
+              <button type="button" class="btn btn-sm" id="btn-refresh-docs">刷新文档</button>
+            </div>
+            <div id="git-status-grid" class="repo-grid"></div>
+          </div>
+          <div class="grid-2">
+            <div class="card">
+              <div class="card-head"><h2>TRACKING.md</h2></div>
+              <div id="tracking-view" class="md-view"></div>
+            </div>
+            <div class="card">
+              <div class="card-head"><h2>porting.toml 分区状态</h2></div>
+              <div id="porting-view" class="stack-gap"></div>
+            </div>
+          </div>
+        </section>
+      </div>
+    </main>
+  </div>
+
+  <nav class="bottom-nav" id="mobile-nav">
+    <button class="bnav-btn active" data-tab="images">刷机</button>
+    <button class="bnav-btn" data-tab="kvm">画面</button>
+    <button class="bnav-btn" data-tab="logs">日志</button>
+    <button class="bnav-btn" data-tab="diag">诊断</button>
+    <button class="bnav-btn" data-tab="build">构建</button>
+    <button class="bnav-btn" data-tab="docs">追踪</button>
+  </nav>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

@@ -14,8 +14,10 @@
 extern "C" {
 #endif
 
-#if defined(__APPLE__)
+#if defined(__APPLE__) && defined(XNU_TARGET_OS_OSX)
 #define SHENG_VFS_DC __attribute__((section("__DATA,__firmware")))
+#elif defined(__APPLE__)
+#define SHENG_VFS_DC __attribute__((section("__DATA_CONST,__const")))
 #else
 #define SHENG_VFS_DC
 #endif

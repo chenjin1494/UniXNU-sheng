@@ -1033,27 +1033,6 @@ static int memBcmCompletionTest() {
     CHECK((rsc[cmd1DataIdx] & (1u << 30)) != 0u);
     CHECK((rsc[cmd2DataIdx] & (1u << 30)) != 0u);
     CHECK(applyMemBcmTier(0));
-    // 6b2. Repeatedly stalled TCS 2 drains cleanly and latches gMemBcm.stalled so future votes stop locking smmu_lock.
-    rsc[statusIdx] = 0u;
-    rsc[cmd0StatusIdx] = 0u;
-    rsc[cmd1StatusIdx] = 0u;
-    rsc[cmd2StatusIdx] = 0u;
-    rsc[irqStatusIdx] = 0u;
-    gBusySchedule.assign(20, {0, 0, 0, 0, 0, 0, 0, 0});
-    gSleepCalls = 0;
-    CHECK(!applyMemBcmTier(2));
-    CHECK(gMemBcm.inFlight && hostSharedHeld && !gMemBcm.stalled);
-    for (unsigned p = 0; p < kMemBcmStallDisablePolls; ++p) reclaimMemBcmInFlight();
-    CHECK(gMemBcm.inFlight && hostSharedHeld && gMemBcm.stallPolls == kMemBcmStallDisablePolls);
-    rsc[statusIdx] = 1u;
-    rsc[cmd0StatusIdx] = 1u << 16;
-    rsc[cmd1StatusIdx] = 1u << 16;
-    rsc[cmd2StatusIdx] = 1u << 16;
-    reclaimMemBcmInFlight();
-    CHECK(!gMemBcm.inFlight && !hostSharedHeld && gMemBcm.stalled && gMemBcm.stallPolls == 0);
-    CHECK(!applyMemBcmTier(2) && !gMemBcm.inFlight && !hostSharedHeld);
-    gMemBcm.stalled = false;
-    CHECK(applyMemBcmTier(0));
     // 6c. Monotonic thermalCapPercent boundary checks (89999/90000/90001/92500/95000).
     CHECK(thermalCapPercent(kThermalNone, true) == 100u);
     CHECK(thermalCapPercent(89999, false) == 100u);
@@ -2319,15 +2298,16 @@ static int d0HidBoostTest() {
     };
 
     // 1. Desktop touchpad/keyboard click (!active_gpu_render, AUTO, nominal):
-    //    d0 sits at 768 MHz before the 200 ms bright_quiet hold, lifts to >= 75% of 2016 MHz (1536 MHz)
-    //    during 1 s HID boost, and settles to 307.2 MHz under Wave B1 bright_save after boost expires.
+    //    d0 sits at 768 MHz (bright_save defaults to 0 per PR #249), lifts to >= 75% of 2016 MHz (1536 MHz)
+    //    during 1 s HID boost, and settles back to the 768 MHz E-floor after boost expires.
     setup();
     auto r = runIdleWithClick(true, 10, 150);
     CHECK(r[0] == 768000);
     CHECK(r[3] == 1u);
     CHECK(r[1] == 1536000); // lowest LUT step >= 75% of 2016 MHz (1512 MHz)
     CHECK(r[2] == 2803200);
-    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 307200);
+    CHECK(field(lineFor(snapshot(), "version="), "bright_save") == 0);
+    CHECK(field(lineFor(snapshot(), "d0 "), "vote_khz") == 768000);
 
     // 2. Desktop touchscreen tap also lifts d0 to 1536 MHz.
     setup();

@@ -18,7 +18,8 @@ def function(signature):
         end += 1
     return source[start:end]
 
-signatures = ('uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCaptureBuffer(',
+signatures = ('void zeroDspBuffer(', 'void copyToDspBuffer(',
+              'uint32_t nextToken(', 'uint32_t captureMapHandle(', 'bool mapCaptureBuffer(',
               'void pumpStockPlayback() {', 'bool shutdownStockAmps(', 'bool prepareStockAmps(',
               'bool setupAmps(', 'bool playStockAmps(', 'bool outputStockAmps(', 'bool muteStockAmps(',
               'bool unmuteStockAmps(', 'bool pauseStockAmps(', 'bool checkStockAmps(',

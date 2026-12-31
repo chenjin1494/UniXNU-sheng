@@ -32,7 +32,8 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.identityservicesd,com.apple.locationd,com.apple.CommCenter,"
  "com.apple.photoanalysisd,com.apple.mediaanalysisd,com.apple.mediastream.mstreamd,com.apple.icloud.searchpartyd,"
  "com.apple.findmy.findmybeaconingd,com.apple.financed,com.apple.softwareupdateservicesd,"
- "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.amsengagementd,com.apple.adid,com.apple.eyereliefd,"
+ // amsengagementd serves com.apple.xpc.amsengagementd for App Store / Apple ID account and purchase prompts; keep it enabled.
+ "com.apple.ndoagent,com.apple.biomesyncd,com.apple.email.maild,com.apple.adid,com.apple.eyereliefd,"
  // Crash or respawn loops seen on hardware (int-176): fairplayd.A2 is KeepAlive and exits at once (22 launches in 6 minutes), passd crashes,
  // obliteration is a data-wipe daemon with nothing to do here. iconservicesagent also dies in CI::GLContext::init, but disabling it leaves
  // the icons missing (seen on hardware), so the usual lite policy keeps it enabled. coreduetd keeps one thread above 50 % of a core for the whole boot
@@ -41,7 +42,37 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  // Advice and statistics services with nothing to advise on here (untagged-3f2bd680: PerfPowerServices alone held 1.8 of 7 CPUs while it
  // wrote its power database, BackgroundShortcutRunner 0.3 to 0.5 all boot, duetexpertd 0.17 in Safari). Temporarily disabled to measure.
  "com.apple.PerfPowerServices,com.apple.PerfPowerServicesExtended,com.apple.perfpowermetricd,com.apple.siriinferenced,"
- "com.apple.siriknowledged,com.apple.siriactionsd,com.apple.duetexpertd,com.apple.modelcatalogd";
+ // siriactionsd serves com.apple.siri.VoiceShortcuts.xpc, required by iPadOS 27 Control Center ControlWidget extensions (Timer, Camera, Calculator);
+ // disabling it causes WorldClockWidget, CalculatorWidget and LauncherControlExtension to trap in WidgetKit. Keep it enabled on demand.
+ "com.apple.siriknowledged,com.apple.duetexpertd,com.apple.modelcatalogd"
+#if !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+ // iPadOS 27 (24C101) heavy background / Apple Intelligence / Spotlight indexing / telemetry / crash-looping daemons verified
+ // against 24C101 System/Library/LaunchDaemons (dasd, chronod, spotlightknowledged.updater, and filesystems.fskitd — whose binary
+ // /usr/libexec/fskitd runs as mobile for external LiveFS/FSKit extensions only and crash-loops every 10 s on 24C101 — crash-loop
+ // on hardware; intelligence* and search/suggest/analytics/biome daemons burn steady background CPU/RAM). Never disable siriactionsd,
+ // familycircled, backboardd, SpringBoard, WidgetRenderer, installd, lsd, trustd, iconservicesagent, runningboardd, mediaserverd, audiomxd.
+ ",com.apple.dasd,com.apple.chronod,com.apple.corespotlightservice,com.apple.spotlight.IndexAgent,"
+ "com.apple.spotlightknowledged,com.apple.spotlightknowledged.updater,com.apple.searchd,com.apple.hybridsearchd,"
+ "com.apple.suggestd,com.apple.BackgroundShortcutRunner,"
+ "com.apple.intelligenceplatformd,com.apple.intelligenceflowd,com.apple.intelligencecontextd,"
+ "com.apple.intelligencetasksd,com.apple.fitnessintelligenced,com.apple.batteryintelligenced,"
+ "com.apple.generativeexperiencesd,com.apple.triald,com.apple.analyticsd,"
+ "com.apple.proactiveeventtrackerd,com.apple.biomed,com.apple.filesystems.fskitd,"
+ // FIX-33: verified 24C101 crash-loop / idle-burning daemons (confirmed via System/Library/xpc/launchd.plist and binary inspection):
+ // accessoryupdaterd spawns UARPUpdaterServiceUSBPD; bookdatastored is Apple Books sync; gamed is Game Center;
+ // com.apple.asd (/usr/libexec/asd, MachService com.apple.asd.scoring, CoreAS anti-spam) is unrelated to com.apple.appstored.
+ "com.apple.accessoryupdaterd,com.apple.bookdatastored,com.apple.asd,com.apple.gamed,"
+ // Boot-stall trim: pure telemetry, analytics, diagnostic push, and OTA crash/tasking daemons verified against 24C101 launchd.plist.
+ // Keep ReportCrash, siriactionsd, appstored, amsengagementd, familycircled, fitcore, and symptomsd intact.
+ "com.apple.wifianalyticsd,com.apple.audioanalyticsd,com.apple.inputanalyticsd,"
+ "com.apple.osanalytics.osanalyticshelper,com.apple.metrickitd,com.apple.cloudtelemetryd,"
+ "com.apple.tailspind,com.apple.OTACrashCopier,com.apple.OTATaskingAgent,"
+ "com.apple.diagnosticspushd,com.apple.diagnosticservicesd,com.apple.enhancedloggingd,"
+ "com.apple.geoanalyticsd,com.apple.appinstallationmetricsd,com.apple.usbctelemetryd,"
+ "com.apple.libsqlite3.dbtelemetryd,com.apple.diagnosticscheckupd,com.apple.hangtelemetryd,"
+ "com.apple.hangreporter,com.apple.ecosystemanalyticsd,com.apple.perfdiagsselfenabled"
+#endif
+ ;
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,
 // at most 1000 bytes, carries only what changes between images: the staged system apps' view over /Applications (their icons), the
 // data-protection class kept on the unencrypted Data volume (PosterBoard's wallpaper store), and the camera daemon off (no camera:
@@ -83,22 +114,23 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
 // ReportMemoryException is off: small daemons cross their advisory memory limits here, and it wrote a diagnostic for each
 // crossing at up to 62% of a CPU (macOS cd43/cd44).
 char PE_builtin_boot_args[]="owner-staged-apps=1 owner-dataprotect=1 uefi-watchdog=1 "
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     "disable-jobs=com.apple.ReportMemoryException "
-#else
-    "disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException "
-#endif
     "sched_preemption_disable_debug_mode=0 interrupt-masked-debug-mode=0 validation_disables=0x11040"
+    " timebase-user=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 exec-env=iconservicesagent:CI_ENABLE_MPS=0"
+    " gpu-owned-coherent=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 dpu-ubwc=2 dpu-vblank=1 als=2 kernel_stack_pages=2 vm_compression_limit=163840"
 #if XNU_TARGET_OS_OSX
-    " timebase-user=1 cs-lazy=1 keyboard-lone=1 armcpu-edge=1 boot-payload-release=1 thermal=1 thermal-ms=100 thermal-level=1 cpufreq-boost=1 board-clock=7 gpu-pool=0 acm_fastsim=1 exec-env=iconservicesagent:CI_ENABLE_MPS=0 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
-    " gpu-owned-coherent=1 gpu-bundle-system=1 disable-watchdogd=1 offline-legacy-cpu-present=1 platform-sleep=1 gop-timed-present=1 kernel_stack_pages=2"
+    " cs-lazy=1 acm_fastsim=1 gpu-bundle-system=1 vmm-hide=adid,fairplayd,fairplaydeviceidentityd,akd,corebrightnessd,apsd,identityservicesd,imagent,AirPlayXPCHelper,AirPlayUIAgent,sharingd,rapportd,ControlCenter,wifip2pd,Weather,WeatherWidget"
+    // The physical panel uses the macOS GPLite path for independent video and cursor planes.
+    ",WindowServer"
+#else
+    " armcpu-idle-latency-us=20 gpu-dcvs-active-min=4 gpu-dcvs-span=2 gpu-dcvs-idle-ms=250 gpu-dcvs-boost-ms=300 gpu-async-bo-free=1"
 #endif
     ;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 static const char macos_disabled_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.ReportMemoryException";
 #endif
-static char policy[6144],jobs[200],enable_jobs[200];
+static char policy[8192],jobs[200],enable_jobs[200];
 volatile int sheng_watchdog_policy_status=-1;
 
 // setup=1 or data-reset=2 (the install entry's "show Hello" choice): remove Setup's completion flags once, so this boot shows the Hello page.
@@ -173,10 +205,16 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  if(!enabled && !jobs[0] && !enable_jobs[0] && !lite && !has_macos_defaults)return 0;
  policy[0]=0;if(strlcat(policy,policy_head,sizeof(policy))>=sizeof(policy))return EINVAL;
  if(enabled && strlcat(policy,policy_watchdogd,sizeof(policy))>=sizeof(policy))return EINVAL;
- if(lite)for(const char *c=lite_jobs;*c;) {if((error=append_job(&c)))return error;}
+ if(lite)for(const char *c=lite_jobs;*c;) {
+  const char *e=c;while(*e && *e!=',')++e;
+  if(e>c && (job_in_list(jobs,c,(size_t)(e-c)) || job_in_list(enable_jobs,c,(size_t)(e-c)))) {c=*e?e+1:e;continue;}
+  if((error=append_job(&c)))return error;
+ }
  if(lite==2) {
   const char *icon_agent="com.apple.iconservices.iconservicesagent";
-  if((error=append_job(&icon_agent)))return error;
+  if(!job_in_list(jobs,icon_agent,strlen(icon_agent)) && !job_in_list(enable_jobs,icon_agent,strlen(icon_agent))) {
+   if((error=append_job(&icon_agent)))return error;
+  }
  }
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
  for(const char *c=macos_disabled_jobs;*c;) {
@@ -206,8 +244,8 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  fd=result;
  // The scratch page keeps the cache-mount environment slots at +0x400, so the policy (the lite list makes it longer than 0x200 bytes) goes
  // out in pieces through the 0x200 bytes at +0x200.
- for(size_t sent=0,total=strlen(policy);sent<total;) {
-  size_t piece=total-sent<0x1f0?total-sent:0x1f0;
+ for(size_t sent=0,policy_len=strlen(policy);sent<policy_len;) {
+  size_t piece=policy_len-sent<0x1f0?policy_len-sent:0x1f0;
   if((error=copyout(policy+sent,scratch+0x200,piece)))goto done;
   struct write_args wr={.fd=fd,.cbuf=scratch+0x200,.nbyte=piece};
   user_ssize_t written=0;
@@ -241,5 +279,9 @@ int sheng_boot_watchdog_policy(void *process, uint64_t scratch) {
  sheng_watchdog_policy_status=error;
  if(lite==2 && !error)printf("sheng launch policy: disabled com.apple.iconservices.iconservicesagent\n");
  printf("sheng bring-up watchdogd launch policy: %d (hardware watchdog not implemented)\n",error);
+#if defined(KERNEL) && !(defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX)
+ extern int xnusu_boot_preload_from_disk(void *, uint64_t) __attribute__((weak_import));
+ if (&xnusu_boot_preload_from_disk) (void)xnusu_boot_preload_from_disk(p, scratch);
+#endif
  return error;
 }

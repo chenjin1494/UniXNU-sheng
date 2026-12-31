@@ -1,0 +1,677 @@
+# SPDX-License-Identifier: BSD-2-Clause-Patent
+# Declarative capability registry for the sheng Tailscale unattended console.
+# Single source of truth for UI rendering, API allow-lists, and sync verification.
+# Whenever a new sysctl, host check, or build action is added, register it here
+# and run `python3 scripts/check-console-sync.py`.
+
+schema_version = 1
+
+[console]
+title = "sheng 无人值守控制台"
+listen_host = "127.0.0.1"
+listen_port = 8787
+tailscale_serve_port = 8787
+
+# ---- Touch, Input & Sensors ----
+
+[[sysctl]]
+name = "kern.unixnu_touch_diag"
+group = "input"
+label = "触控诊断与 40x60 热力图"
+access = "rd"
+type = "string"
+view = "touch_heatmap"
+porting_area = "input"
+description = "One frame of the touch thread: counters, fingers and the delta of every node"
+
+[[sysctl]]
+name = "kern.unixnu_als_diag"
+group = "input"
+label = "环境光传感器 (ALS)"
+access = "rd"
+type = "string"
+porting_area = "power"
+description = "Read-only QSH ALS, QRTR, TFTP and FastRPC sensorspd telemetry"
+
+[[sysctl]]
+name = "kern.unixnu_imu"
+group = "input"
+label = "六轴惯导与方向 (IMU)"
+access = "rd"
+type = "string"
+porting_area = "input"
+description = "Read-only QSH IMU accelerometer and orientation telemetry"
+
+[[sysctl]]
+name = "kern.unixnu_fingerprint"
+group = "input"
+label = "指纹 (FPC1020 / QSEE)"
+access = "rd"
+type = "string"
+porting_area = "input"
+description = "Read-only FPC1020 fingerprint hardware and QSEE channel status"
+
+[[sysctl]]
+name = "kern.unixnu_kb_backlight"
+group = "input"
+label = "键盘背光亮度"
+access = "rw"
+type = "int"
+min = 0
+max = 100
+porting_area = "keyboard"
+description = "Keyboard cover backlight level (0..100)"
+
+[[sysctl]]
+name = "kern.unixnu_led_mode"
+group = "input"
+label = "隐私绿灯模式"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=自动", "1=关闭", "2=常亮"]
+porting_area = "input"
+description = "Front privacy green LED mode (0=auto, 1=off, 2=on)"
+
+# ---- Wi-Fi & Network ----
+
+[[sysctl]]
+name = "kern.unixnu_wifi_diag"
+group = "network"
+label = "Wi-Fi 状态摘要"
+access = "rd"
+type = "string"
+view = "wifi_summary"
+porting_area = "network"
+description = "Read-only Wi-Fi bring-up, regulatory/5GHz channel state and recent driver notices"
+
+[[sysctl]]
+name = "kern.unixnu_wifi_log"
+group = "network"
+label = "Wi-Fi 环日志 (512 行)"
+access = "rd"
+type = "string"
+view = "log"
+porting_area = "network"
+description = "The WiFi module's last 512 lines"
+
+[[sysctl]]
+name = "kern.unixnu_wifi_aspm"
+group = "network"
+label = "WCN7850 ASPM L1"
+access = "rw"
+type = "int"
+allowed_values = [0, 1]
+options = ["0=关闭", "1=L1"]
+confirm = true
+porting_area = "network"
+description = "WCN7850 PCIe ASPM L1 post-load control (0=off, 1=L1)"
+
+[[sysctl]]
+name = "kern.unixnu_wifi_sleep_off"
+group = "network"
+label = "休眠 Wi-Fi 策略"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=保持", "1=关射频", "2=关射频+MHI M3"]
+confirm = true
+porting_area = "network"
+description = "Wi-Fi across platform sleep (0=keep, 1=radio off, 2=also MHI M3)"
+
+[[sysctl]]
+name = "kern.unixnu_awdl_rxcfg"
+group = "network"
+label = "AWDL 接收环变体"
+access = "rw"
+type = "int"
+min = 0
+max = 15
+porting_area = "network"
+description = "AWDL receive-ring test variant"
+
+# ---- Display, GPU & External DP ----
+
+[[sysctl]]
+name = "kern.unixnu_disp_diag"
+group = "display"
+label = "显示与 GPU 遥测"
+access = "rd"
+type = "string"
+porting_area = "display"
+description = "Live GopFramebuffer and Adreno740 telemetry snapshot"
+
+[[sysctl]]
+name = "hw.unixnu_dpu_ubwc_scanout"
+group = "display"
+label = "DPU UBWC 4.0 直出"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=关闭", "1=仅应用", "2=全部"]
+confirm = true
+porting_area = "display"
+description = "Enable DPU UBWC 4.0 direct scanout (0=off, 1=apps, 2=all)"
+
+[[sysctl]]
+name = "kern.unixnu_dp_status"
+group = "display"
+label = "USB-C DP 外接屏状态"
+access = "rd"
+type = "string"
+porting_area = "display"
+description = "USB-C DisplayPort Alt-Mode status, DPCD, link training, and EDID modes (dp=1/2/3)"
+
+[[sysctl]]
+name = "kern.unixnu_dp_ctrl"
+group = "display"
+label = "USB-C DP 控制"
+access = "rw"
+type = "int"
+allowed_values = [1, 2, 3, 4, 5, 6, 7]
+options = ["1=重探测", "2=硬件", "3=关闭", "4=训练+TPG", "5=关TPG", "6=翻转lane", "7=切换模式"]
+confirm = true
+porting_area = "display"
+description = "USB-C DP ctrl: 1=reprobe 2=hw 3=off 4=train+TPG 5=TPG-off 6=flip-lanemap 7=next-mode"
+
+[[sysctl]]
+name = "kern.unixnu_disp_standby"
+group = "display"
+label = "显示管线待机模式"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2, 3]
+options = ["0=关闭", "1=审计", "2=软待机", "3=门控时钟"]
+confirm = true
+porting_area = "display"
+description = "Opt-in display pipeline standby mode (0=off, 1=audit, 2=soft, 3=clkgate)"
+
+[[sysctl]]
+name = "kern.unixnu_panel_bias_sleep"
+group = "display"
+label = "屏幕偏压断电策略"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=保持", "1=仅系统休眠", "2=每次息屏"]
+confirm = true
+porting_area = "display"
+description = "Panel bias off in standby (0=keep, 1=only for platform sleep, 2=every screen-off)"
+
+[[sysctl]]
+name = "kern.unixnu_panel_off_park"
+group = "display"
+label = "息屏核停泊策略"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=关闭", "1=0x07 E核", "2=0x01 CPU0"]
+confirm = true
+porting_area = "cpu"
+description = "Panel-off scheduler core-parking mode (0=off, 1=0x07 E-cores, 2=0x01 CPU0)"
+
+[[sysctl]]
+name = "kern.unixnu_p1disp01"
+group = "display"
+label = "P1DISP01 Latch 环快照"
+access = "rd"
+type = "opaque"
+porting_area = "display"
+description = "Live snapshot of GopFramebuffer P1DISP01 latch ring (requires phase1-obs=1)"
+
+# ---- CPU, Power, Charge, Sleep, Storage & USB ----
+
+[[sysctl]]
+name = "kern.unixnu_cpufreq"
+group = "power"
+label = "CPU 调频与 EPSS 状态"
+access = "rd"
+type = "string"
+porting_area = "cpu"
+description = "Cached EPSS domain state and CPU governor sample (kHz, per mille, nanoseconds)"
+
+[[sysctl]]
+name = "kern.unixnu_cpufreq_lut"
+group = "power"
+label = "EPSS 原始频率 LUT (v2)"
+access = "rd"
+type = "opaque"
+porting_area = "cpu"
+description = "Cached raw SM8550 EPSS frequency LUT snapshot, version 2"
+
+[[sysctl]]
+name = "kern.unixnu_charger_diag"
+group = "power"
+label = "电池与 MiPPS 充电遥测"
+access = "rd"
+type = "string"
+porting_area = "power"
+description = "Read-only battery, charger and MiPPS auth telemetry"
+
+[[sysctl]]
+name = "kern.unixnu_charge_limit"
+group = "power"
+label = "充电上限百分比"
+access = "rw"
+type = "int"
+allowed_values = [0, 60, 65, 70, 75, 80, 85, 90, 95]
+options = ["0=关闭", "60%", "65%", "70%", "75%", "80%", "85%", "90%", "95%"]
+porting_area = "power"
+description = "Opt-in battery charge limit percent (0=off, 60..95)"
+
+[[sysctl]]
+name = "kern.unixnu_power_mode"
+group = "power"
+label = "平台电源模式"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=自动", "1=低功耗", "2=高性能"]
+porting_area = "power"
+description = "Sheng platform power mode (0=auto, 1=low, 2=high)"
+
+[[sysctl]]
+name = "kern.unixnu_pm_settings"
+group = "power"
+label = "IOPM 电源策略详情"
+access = "rd"
+type = "string"
+porting_area = "power"
+description = "Sheng power policy mode, IOPM settings mask, and live power state"
+
+[[sysctl]]
+name = "kern.unixnu_psci_idle"
+group = "power"
+label = "PSCI CPU_SUSPEND 模式"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2, 3, 4]
+options = ["0=关闭", "1=息屏", "2=自适应", "3=金丝雀", "4=停泊"]
+confirm = true
+porting_area = "power"
+description = "Opt-in ArmCpu PSCI CPU_SUSPEND idle mode (0=off, 1=panel_off, 2=adaptive, 3=canary, 4=parked)"
+
+[[sysctl]]
+name = "kern.unixnu_bright_save"
+group = "power"
+label = "亮屏省电 (Wave B1)"
+access = "rw"
+type = "int"
+allowed_values = [0, 1]
+options = ["0=关闭", "1=Wave B1"]
+porting_area = "power"
+description = "Bright-screen CPU/DDR/GPU idle saver (0=off, 1=Wave B1)"
+
+[[sysctl]]
+name = "kern.unixnu_sleep_psci"
+group = "power"
+label = "深度休眠 PSCI 状态"
+access = "rw"
+type = "int"
+allowed_values = [0, 1073741828, 1090519108]
+options = ["0=WFI", "0x40000004=核断电", "0x41000044=簇断电"]
+confirm = true
+porting_area = "power"
+description = "Platform sleep deep wait PSCI power_state (0=WFI, 0x40000004=core, 0x41000044=cluster)"
+
+[[sysctl]]
+name = "kern.unixnu_ufs_ah8"
+group = "power"
+label = "UFS Auto-Hibern8 (ms)"
+access = "rw"
+type = "int"
+min = 0
+max = 1000
+confirm = true
+porting_area = "storage"
+description = "UFS Auto-Hibern8 idle timer in ms (0=off, 1..1000)"
+
+[[sysctl]]
+name = "kern.unixnu_ufs_readv"
+group = "power"
+label = "UFS 流水线读"
+access = "rw"
+type = "int"
+allowed_values = [0, 1]
+options = ["0=单次", "1=流水线"]
+confirm = true
+porting_area = "storage"
+description = "UFS pipelined multi-slot store reads (0=single run, 1=pipelined)"
+
+[[sysctl]]
+name = "kern.unixnu_usb_diag"
+group = "power"
+label = "USB DWC3 / xHCI 诊断"
+access = "rd"
+type = "string"
+porting_area = "usb"
+description = "QcomDwc3 device and host state, xHCI interrupters and first failed transfers"
+
+# ---- System, Diagnostics, Audio & Security ----
+
+[[sysctl]]
+name = "kern.sheng_reboot_bootloader"
+group = "system"
+label = "重启回 Fastboot 控制"
+access = "rw"
+type = "int"
+allowed_values = [0, 1, 2]
+options = ["0=清标志", "1=优雅进 Fastboot", "2=强制复位进 Fastboot"]
+confirm = true
+porting_area = "diagnostics"
+description = "Reboot to fastboot (0=clear mark, 1=orderly fastboot, 2=immediate fastboot)"
+
+[[sysctl]]
+name = "kern.unixnu_prev_log"
+group = "system"
+label = "上一轮 UFS BootLog"
+access = "rd"
+type = "opaque"
+porting_area = "diagnostics"
+description = "The previous run's UFS log, copied before this run's log writer started"
+
+[[sysctl]]
+name = "kern.unixnu_diag_request"
+group = "system"
+label = "触发诊断导出"
+access = "rw"
+type = "int"
+min = 0
+max = 10
+confirm = true
+porting_area = "diagnostics"
+description = "Request one enabled diagnostic export"
+
+[[sysctl]]
+name = "kern.unixnu_diag_status"
+group = "system"
+label = "诊断导出状态"
+access = "rd"
+type = "int"
+porting_area = "diagnostics"
+description = "Diagnostic export state"
+
+[[sysctl]]
+name = "kern.unixnu_fairplay_diag"
+group = "system"
+label = "FairPlay / vmm-hide 计数"
+access = "rd"
+type = "string"
+porting_area = "arm64e-os"
+description = "SoftwareAES selector, question and malformed-request counters and vmm-hide telemetry"
+
+[[sysctl]]
+name = "kern.unixnu_aks_diag"
+group = "system"
+label = "AppleKeyStoreState 遥测"
+access = "rd"
+type = "string"
+porting_area = "arm64e-os"
+description = "AppleKeyStoreState selector, per-user handle, recent-call, ACM (incl. verified/cleared counters), and live keybag state telemetry"
+
+[[sysctl]]
+name = "kern.unixnu_dt_miss"
+group = "system"
+label = "设备树缺失属性"
+access = "rd"
+type = "string"
+porting_area = "diagnostics"
+description = "Device-tree properties asked for by name and not found"
+
+[[sysctl]]
+name = "kern.unixnu_fp_calls"
+group = "system"
+label = "FairPlayIOKit 调用计数"
+access = "rd"
+type = "string"
+porting_area = "arm64e-os"
+description = "External-method calls to FairPlayIOKit user clients"
+
+[[sysctl]]
+name = "kern.unixnu_mic_diag"
+group = "system"
+label = "麦克风与 AudioReach 状态"
+access = "rd"
+type = "string"
+porting_area = "audio"
+description = "Read-only microphone bring-up and AudioReach capture status"
+
+[[sysctl]]
+name = "kern.unixnu_audio_diag"
+group = "system"
+label = "音频 DSP / 功放 / IOA2 遥测"
+access = "rd"
+type = "string"
+porting_area = "audio"
+description = "Read-only audio DSP, amplifier, PCM peak and NativeIOA2 playback telemetry"
+
+[[sysctl]]
+name = "kern.unixnu_cam_diag"
+group = "system"
+label = "相机与虚拟 UVC 状态"
+access = "rd"
+type = "string"
+porting_area = "camera"
+description = "SM8550 QcomCamera and pure-kernel Virtual UVC 1.1 status"
+
+# ---- Kernel KVM (Phase 5, Root-Only) ----
+
+[[sysctl]]
+name = "kern.unixnu_fb_frame"
+group = "display"
+label = "实时帧缓冲降采样 (KVM)"
+access = "rd"
+type = "opaque"
+porting_area = "display"
+description = "Root-only downsampled RGB565 framebuffer snapshot (SHFB header)"
+
+[[sysctl]]
+name = "kern.unixnu_fb_frame_hd"
+group = "display"
+label = "高清帧缓冲截图 (KVM HD)"
+access = "rd"
+type = "opaque"
+porting_area = "display"
+description = "Root-only HD 1524x1016 RGB888 framebuffer snapshot (SHFB header)"
+
+[[sysctl]]
+name = "kern.unixnu_input_touch"
+group = "input"
+label = "远程触控注入 (KVM)"
+access = "rw"
+type = "string"
+confirm = true
+porting_area = "input"
+description = "Root-only synthetic touch input (id 1..8, 3s auto-release)"
+
+[[sysctl]]
+name = "kern.unixnu_input_button"
+group = "input"
+label = "远程实体按键注入 (KVM)"
+access = "rw"
+type = "string"
+confirm = true
+porting_area = "input"
+description = "Root-only synthetic button press (power=2, vol+=4, vol-=8)"
+
+# ---- Host Tests ----
+
+# The external FIX-12 EnvCheck fixture runs its guide and icon checks in
+# iOS-Env-Check/scripts/run_tests.sh on the Xcode host, outside this console.
+
+[[test]]
+id = "kvm-core"
+label = "内核 KVM 核心单测 (帧转换/触控/按键)"
+cmd = ["python3", "scripts/check-kvm-host.py"]
+script = "scripts/check-kvm-host.py"
+
+[[test]]
+id = "qsh-imu"
+label = "QSH IMU 编解码与零浮点单测"
+cmd = ["python3", "scripts/check-qsh-imu-host.py"]
+script = "scripts/check-qsh-imu-host.py"
+
+[[test]]
+id = "audio-probe"
+label = "音频 DSP 缓冲、IOA2 时钟连续性与环隔离单测"
+cmd = ["python3", "scripts/check-audio-probe-host.py"]
+script = "scripts/check-audio-probe-host.py"
+
+[[test]]
+id = "orient-math"
+label = "自动旋转滤波数学单测"
+cmd = ["python3", "tools/rootless-jb/scripts/check_orient_math.py"]
+script = "tools/rootless-jb/scripts/check_orient_math.py"
+
+[[test]]
+id = "touch-core"
+label = "触控核心单测 (含负向自愈)"
+cmd = ["bash", "-c", "cc -O2 -Wall -Wextra drivers/ShengNovatekTouch/NvtTouchCore.c drivers/ShengNovatekTouch/Test/touch-core.c -lm -o /tmp/sheng-touch-core-test && /tmp/sheng-touch-core-test"]
+script = "drivers/ShengNovatekTouch/Test/touch-core.c"
+
+[[test]]
+id = "wifi-scan"
+label = "Wi-Fi 扫描结构测试"
+cmd = ["python3", "scripts/check-wifi-scan-host.py"]
+script = "scripts/check-wifi-scan-host.py"
+
+[[test]]
+id = "wifi-scan-policy"
+label = "Wi-Fi 扫描策略测试"
+cmd = ["python3", "scripts/check-wifi-scan-policy-host.py"]
+script = "scripts/check-wifi-scan-policy-host.py"
+
+[[test]]
+id = "wifi-scan-result"
+label = "Wi-Fi 扫描结果布局测试"
+cmd = ["python3", "scripts/check-wifi-scan-result-host.py"]
+script = "scripts/check-wifi-scan-result-host.py"
+
+[[test]]
+id = "wifi-association"
+label = "Wi-Fi 关联与缓存重扫测试"
+cmd = ["python3", "scripts/check-wifi-association.py"]
+script = "scripts/check-wifi-association.py"
+
+[[test]]
+id = "wifi-link"
+label = "Wi-Fi 链路/信道测试"
+cmd = ["python3", "scripts/check-wifi-link-host.py"]
+script = "scripts/check-wifi-link-host.py"
+
+[[test]]
+id = "wifi-awdl"
+label = "Wi-Fi AWDL 协议测试"
+cmd = ["python3", "scripts/check-wifi-awdl-host.py"]
+script = "scripts/check-wifi-awdl-host.py"
+
+[[test]]
+id = "wifi-log-export"
+label = "Wi-Fi 日志导出测试"
+cmd = ["python3", "scripts/check-wifi-log-export-host.py"]
+script = "scripts/check-wifi-log-export-host.py"
+
+[[test]]
+id = "button-probe"
+label = "按键 sink seqlock、有界 IRQ SPMI 与读失败保状态单测"
+cmd = ["python3", "scripts/check-button-probe-host.py"]
+script = "scripts/check-button-probe-host.py"
+
+[[test]]
+id = "console-sync"
+label = "控制台注册表同步校验"
+cmd = ["python3", "scripts/check-console-sync.py"]
+script = "scripts/check-console-sync.py"
+
+[[test]]
+id = "porting-toml"
+label = "porting.toml 语法校验"
+cmd = ["python3", "-c", "import tomllib, pathlib; d = tomllib.loads(pathlib.Path('porting.toml').read_text()); print('OK areas:', len(d['area']))"]
+script = "porting.toml"
+
+[[test]]
+id = "console-unit"
+label = "无人值守控制台宿主机单测"
+cmd = ["python3", "tools/unattended-console/test_console.py"]
+script = "tools/unattended-console/test_console.py"
+
+[[test]]
+id = "xnusu-host"
+label = "XnuSU 核心单测 / 契约与 E2E"
+cmd = ["python3", "../XnuSU/scripts/build.py"]
+script = "../XnuSU/scripts/build.py"
+
+# ---- Build & Pack Actions ----
+
+[[build]]
+id = "build-kernel"
+label = "编译内核并 Prelink (iPadOS 27.3.1)"
+confirm = true
+description = "运行 ./unixnu kernel -D ../UniXNU-sheng --os ipados-27.3.1-24C101"
+script = "scripts/package.sh"
+
+[[build]]
+id = "build-payload-bootimg"
+label = "打包 payload + boot-12gb.img"
+confirm = true
+description = "复用现有 kernel.macho、runtime 与 12 GiB UEFI 重新打包并更新 boot-12gb.img"
+script = "scripts/build-uefi-sheng.sh"
+
+# ---- Quick Allow-Listed Device Shell Commands ----
+
+[[shell_preset]]
+id = "ifconfig-en0"
+label = "ifconfig en0"
+cmd = "ifconfig en0"
+
+[[shell_preset]]
+id = "ls-wifi-etc"
+label = "查看 Wi-Fi 配置目录"
+cmd = "ls -la /private/var/ngpu/etc/wifi"
+
+[[shell_preset]]
+id = "cat-wpa-conf"
+label = "查看 wpa_supplicant.conf"
+cmd = "cat /private/var/ngpu/etc/wifi/wpa_supplicant.conf"
+
+[[shell_preset]]
+id = "ls-var-run"
+label = "查看 /private/var/run"
+cmd = "ls -la /private/var/run"
+
+[[shell_preset]]
+id = "reboot-fastboot-orderly"
+label = "优雅重启回 Fastboot"
+cmd = "/usr/libexec/reboot-fastboot"
+confirm = true
+
+[[shell_preset]]
+id = "reboot-fastboot-force"
+label = "强制复位回 Fastboot"
+cmd = "/usr/libexec/reboot-fastboot -f"
+confirm = true
+
+[[shell_preset]]
+id = "reboot-fastboot-clear"
+label = "清除 SDAM Bootloader 标志"
+cmd = "/usr/libexec/reboot-fastboot --clear"
+
+[[shell_preset]]
+id = "xnusu-diag"
+label = "XnuSU 内核遥测"
+cmd = "sysctl -n kern.unixnu_xnusu_diag"
+
+[[shell_preset]]
+id = "xnusu-mod-list"
+label = "XnuSU 已安装模块"
+cmd = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu module list"
+
+[[shell_preset]]
+id = "xnusu-hw-status"
+label = "XnuSU 硬件伪装状态"
+cmd = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu hw status"
+
+[[shell_preset]]
+id = "xnusu-rh-status"
+label = "XnuSU Root 隐藏状态"
+cmd = "/private/var/db/.xnusu.4b8f1d7c/usr/bin/xnusu module action root-hide status"

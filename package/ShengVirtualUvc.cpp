@@ -12,10 +12,12 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <libkern/OSKextLib.h>
+#include <libkern/c++/OSArray.h>
 #include <libkern/c++/OSData.h>
 #include <libkern/c++/OSDictionary.h>
 #include <libkern/c++/OSNumber.h>
 #include <libkern/c++/OSString.h>
+#include <pexpert/pexpert.h>
 #include <kern/thread.h>
 #include <kern/clock.h>
 #include <string.h>
@@ -75,6 +77,7 @@ struct UvcStats {
     uint32_t stage = 0;
     uint32_t portsCreated = 0;
     uint32_t devicesCreated = 0;
+    uint32_t ifacesTagged = 0;
     uint32_t pipesCreated = 0;
     uint32_t ctrlReqs = 0;
     uint32_t ctrlDone = 0;
@@ -305,7 +308,9 @@ public:
             if (!pdict) continue;
             OSData *pnData = OSData::withBytes(&portNum, sizeof(portNum));
             OSData *pData  = OSData::withBytes(&portNum, sizeof(portNum));
-            OSNumber *conn = OSNumber::withNumber(255ULL, 32); // Internal built-in connector
+            uint32_t connType = 255u; // Internal built-in connector by default (cam-connector=<N> overrides)
+            (void)PE_parse_boot_argn("cam-connector", &connType, sizeof(connType));
+            OSNumber *conn = OSNumber::withNumber(static_cast<unsigned long long>(connType), 32);
             const uint32_t locId = 0x05100000u + (portNum << 16);
             OSNumber *loc  = OSNumber::withNumber(locId, 32);
             if (pnData) { pdict->setObject("usb-port-number", pnData); pnData->release(); }
@@ -904,6 +909,46 @@ extern "C" void sheng_uvc_start(void)
         if (i == 0) gUvcStats.d0PwrRc = drc;
         else if (i == 1) gUvcStats.d1PwrRc = drc;
         IOSleep(80);
+
+        // Wait briefly for AppleUSBHostCompositeDevice to attach UVC IOUSBHostInterface children,
+        // then merge CameraAssistantBundleID + CameraAssistantConfiguration so UVCAssistant's
+        // UVCExtensionProvider matches on iPadOS (which ships without DriverKit-UVCUserService.dext).
+        uint32_t taggedForDev = 0;
+        for (int waitIf = 0; waitIf < 25 && taggedForDev < 2; ++waitIf) {
+            OSIterator *it = dev->getChildIterator(gIOServicePlane);
+            if (it) {
+                OSObject *obj = nullptr;
+                while ((obj = it->getNextObject()) != nullptr) {
+                    IOService *child = OSDynamicCast(IOService, obj);
+                    if (!child) continue;
+                    OSNumber *icls = OSDynamicCast(OSNumber, child->getProperty("bInterfaceClass"));
+                    if (!icls || icls->unsigned32BitValue() != 14u) continue;
+                    if (child->getProperty("CameraAssistantBundleID")) continue;
+
+                    OSDictionary *cfg = OSDictionary::withCapacity(1);
+                    OSArray *hideArr = OSArray::withCapacity(1);
+                    OSDictionary *hideItem = OSDictionary::withCapacity(1);
+                    OSNumber *entType = OSNumber::withNumber(3ULL, 32);
+                    if (cfg && hideArr && hideItem && entType) {
+                        hideItem->setObject("UVCControlEntityType", entType);
+                        hideArr->setObject(hideItem);
+                        cfg->setObject("UVCCameraHideControls", hideArr);
+                        child->setProperty("CameraAssistantConfiguration", cfg);
+                    }
+                    OSSafeReleaseNULL(entType);
+                    OSSafeReleaseNULL(hideItem);
+                    OSSafeReleaseNULL(hideArr);
+                    OSSafeReleaseNULL(cfg);
+
+                    child->setProperty("CameraAssistantBundleID", "com.apple.cmio.uvcassistantextension");
+                    child->registerService();
+                    taggedForDev++;
+                    gUvcStats.ifacesTagged++;
+                }
+                it->release();
+            }
+            if (taggedForDev < 2) IOSleep(20);
+        }
     }
     gUvcStats.stage = 11;
 }
@@ -914,13 +959,13 @@ extern "C" size_t sheng_uvc_report(char *dst, size_t cap)
     const unsigned long hcPwr = gUvcController ? gUvcController->getPowerState() : 99ul;
     const unsigned long p0Pwr = (gUvcController && gUvcController->ports[0]) ? gUvcController->ports[0]->getPowerState() : 99ul;
     const int n = snprintf(dst, cap,
-        "uvc: stage=%u pwr=%lu/%lu prc=0x%x/0x%x rrc=0x%x/0x%x drc=0x%x/0x%x ports=%u devs=%u pipes=%u "
+        "uvc: stage=%u pwr=%lu/%lu prc=0x%x/0x%x rrc=0x%x/0x%x drc=0x%x/0x%x ports=%u devs=%u ifaces=%u pipes=%u "
         "ctrl=%u/%u probe=%u commit=%u bulk=%u frames=%u aborts=%u open=%u close=%u\n",
         gUvcStats.stage, hcPwr, p0Pwr,
         static_cast<unsigned>(gUvcStats.hcPwrRc), static_cast<unsigned>(gUvcStats.p0PwrRc),
         static_cast<unsigned>(gUvcStats.p0ResetRc), static_cast<unsigned>(gUvcStats.p1ResetRc),
         static_cast<unsigned>(gUvcStats.d0PwrRc), static_cast<unsigned>(gUvcStats.d1PwrRc),
-        gUvcStats.portsCreated, gUvcStats.devicesCreated, gUvcStats.pipesCreated,
+        gUvcStats.portsCreated, gUvcStats.devicesCreated, gUvcStats.ifacesTagged, gUvcStats.pipesCreated,
         gUvcStats.ctrlReqs, gUvcStats.ctrlDone, gUvcStats.uvcProbeReqs, gUvcStats.uvcCommitReqs,
         gUvcStats.bulkReqs, gUvcStats.bulkFramesSent, gUvcStats.bulkAborts,
         gUvcStats.streamOpens, gUvcStats.streamCloses);

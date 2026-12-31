@@ -130,10 +130,50 @@ static inline void sheng_gpu_dcvs_set_cpuss_thermal_cap(ShengGpuDcvsConfig *cfg,
     cfg->cpuss_thermal_cap = enabled;
 }
 
+/* Distinguish sustained 3D gaming renderers from lightweight background/compositor-side
+ * Metal clients (SpringBoard, UI kits, widgets) so desktop/120 Hz display-flip bursts still
+ * wake & boost GPU promptly instead of starving display_wake.
+ *
+ * Enters sustained-render suppression only when a non-WindowServer Metal client is active AND
+ * GPU utilization is genuinely sustained (>= 250 pm to enter across 3 consecutive samples,
+ * >= 200 pm to hold), AND drops suppression immediately if an active display flip-wait burst
+ * hits while the GPU is sitting at a low OPP floor without sustained heavy load. */
+typedef struct {
+    uint8_t busy_streak;
+    bool sustained;
+} ShengGpuDcvsRenderState;
+
+static inline bool sheng_gpu_dcvs_sustained_render_update(
+    ShengGpuDcvsRenderState *st,
+    bool raw_active_gpu_render,
+    uint32_t gpu_busy_pm,
+    bool display_flip_burst)
+{
+    if (!st) return raw_active_gpu_render && !display_flip_burst;
+    if (!raw_active_gpu_render) {
+        st->busy_streak = 0u;
+        st->sustained = false;
+        return false;
+    }
+    const uint32_t thr = st->sustained ? 200u : 250u;
+    if (gpu_busy_pm >= thr) {
+        if (st->busy_streak < 3u) ++st->busy_streak;
+        if (st->busy_streak >= 3u) st->sustained = true;
+    } else {
+        st->busy_streak = 0u;
+        st->sustained = false;
+    }
+    /* Active 120 Hz display flip burst overrides suppression unless GPU is heavily saturated (>= 500 pm). */
+    if (display_flip_burst && gpu_busy_pm < 500u) {
+        return false;
+    }
+    return st->sustained;
+}
+
 /* Compute runtime effective DCVS config from boot defaults, power mode, panel-off state,
  * multi-source thermal pressure level (0=Nominal, 1=Moderate, 2=Heavy, 3=Trapping, 4=Sleeping),
- * and active non-WindowServer GPU renderer state (desktop-only display_wake suppression during gaming).
- * Always allows thermal cooldown down to L1 (220 MHz / 2.14 GB/s). */
+ * and sustained non-WindowServer 3D GPU renderer state (desktop-only display_wake suppression
+ * during sustained gaming). Always allows thermal cooldown down to L1 (220 MHz / 2.14 GB/s). */
 static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
     const ShengGpuDcvsConfig *base,
     uint32_t power_mode,
@@ -145,10 +185,15 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
     if (cfg.max_level < 1u || cfg.max_level > SHENG_GPU_TOP) cfg.max_level = SHENG_GPU_TOP;
     cfg.thermal_floor = 1u;
 
+    /* When cpuss_thermal_cap=false (default decoupled GPU-die curve), CPUSS Moderate/Heavy
+     * (thermal_level 1..2) must not starve display_wake; GPU thermal safety stays enforced
+     * by the GPU-die ramp/cooldown curve (gpu_mc < resume_mc) and thermal_level >= 3. */
+    const bool cpuss_blocks_wake = (thermal_level >= 3u) || (cfg.cpuss_thermal_cap && thermal_level >= 1u);
+
     if (cfg.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_OFF) {
         cfg.display_wake = false;
     } else if (cfg.display_wake_mode == SHENG_GPU_DISPLAY_WAKE_DESKTOP) {
-        cfg.display_wake = (!active_gpu_render && thermal_level == 0u &&
+        cfg.display_wake = (!active_gpu_render && !cpuss_blocks_wake &&
                             power_mode == SHENG_GPU_PM_AUTO && !panel_off);
     } else {
         cfg.display_wake = true;
@@ -173,8 +218,8 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
     }
 
     if (thermal_level >= 1u) {
-        cfg.display_wake = false;
         if (thermal_level >= 3u) {
+            cfg.display_wake = false;
             cfg.floor = 1u;
             cfg.active_floor = 1u;
             if (thermal_level == 3u) {
@@ -184,9 +229,10 @@ static inline ShengGpuDcvsConfig sheng_gpu_dcvs_effective_config_ex(
             }
             cfg.allow_boost = false;
         } else if (cfg.cpuss_thermal_cap) {
-            /* Legacy rollback (gpu-dcvs-cpuss-cap=1): clamp GPU max_level on CPUSS Moderate/Heavy.
+            /* Legacy rollback (gpu-dcvs-cpuss-cap=1): clamp GPU max_level & disable display_wake on CPUSS Moderate/Heavy.
              * By default (cpuss_thermal_cap=false), thermal_level <= 2 leaves Adreno 740 governed by
              * its own GPU-die thermal curve (90.5..94.5 C ramp, >= 95 C cooldown to L1). */
+            cfg.display_wake = false;
             if (thermal_level == 1u) {
                 if (cfg.max_level > 6u) cfg.max_level = 6u;
             } else {

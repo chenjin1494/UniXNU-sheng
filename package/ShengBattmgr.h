@@ -8,7 +8,7 @@
  * port configured it). */
 #ifndef SHENG_BATTMGR_H
 #define SHENG_BATTMGR_H
-#include "ShengChargeAbi.h"
+#include <stdint.h>
 #ifdef __cplusplus
 extern "C" {
 #endif
@@ -56,7 +56,7 @@ enum {
      * thermal level, the charge current the charger runs, the board's view of the adapter (type, watts, PD authenticated), battery
      * authentication of both cells, input suspended, battery health and state of health */
     BmUsbAdapter, BmUsbLimit, BmUsbMax, BmChargeType, BmThermalLevel, BmChargeCurrent, BmRealType, BmPowerMax, BmPdVerified,
-    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmThermalLevelMax, BmProbeOS1, BmProbeOS1Full, BmProbeOS1Second, BmProbeOS1SecondFull, BmFields
+    BmAuthentic, BmSlaveAuthentic, BmInputSuspend, BmSmartChg, BmHealth, BmSoh, BmThermalLevelMax, BmFields
 };
 
 typedef struct {
@@ -70,12 +70,10 @@ typedef struct {
     /* the input current limit on a computer's port: what a standard port (SDP) gets, 0 to leave the firmware's; the port type the
      * tries count for; the value due to be sent, the one in flight, tries for this port type, sets the firmware took, the last result
      * (the firmware's, or -60 timed out) */
-    uint32_t sdp_limit_ua, usb_set_blocked;
-    uint8_t abi, candidate_abi;
+    uint32_t sdp_limit_ua;
     int32_t limit_port;
     uint32_t limit_due, limit_in_flight, limit_tries, limit_sets;
     int32_t limit_result;
-    uint8_t no_gain, mixed_cycle, source_blocked, ucsi_pd; /* current history and connector state */
     int8_t keyboard_wanted, keyboard_acked, keyboard_in_flight; /* -1 unknown/none, 0 detached, 1 attached */
     uint8_t keyboard_tries;
     uint32_t keyboard_sets;
@@ -115,7 +113,7 @@ typedef struct {
     int external_known, status_known; /* unknown charger state must not publish a disconnect */
     int voltage_mv, current_ma;   /* current: positive while the battery takes charge */
     int temperature, temperature_valid;  /* valid: a reading in the range a battery can have */
-    int gauges_valid, raw_mah, full_mah, design_mah, cycles;
+    int raw_mah, full_mah, design_mah, cycles;
     int time_to_empty_min, time_to_full_min;  /* -1 unknown */
     uint32_t adapter_family;      /* kIOPSFamilyCode value, 0 when no adapter */
     int adapter_mv, adapter_ma, adapter_watts;
@@ -139,9 +137,6 @@ enum {BmAcDebounceStable = 0, BmAcDebouncePending = 1};
 enum {BmIgnored = 0, BmAnswer = 1, BmCycleDone = 2, BmNotified = 3, BmEnabled = 4};
 
 void sheng_battmgr_init(ShengBattmgr *b);
-void sheng_battmgr_cable_changed(ShengBattmgr *b, int sourcing);
-int sheng_battmgr_port(const ShengBattmgr *b);
-int sheng_battmgr_sink_type(const ShengBattmgr *b, uint32_t status, int disconnected, int negotiating);
 /* Queue the latest cover state. Calls are serialized by the battery work loop. */
 void sheng_battmgr_keyboard(ShengBattmgr *b, int attached);
 /* Configure opt-in hardware bypass charge limit: 0 disables (two-stage clear on 0x70); 60..95 enables. */

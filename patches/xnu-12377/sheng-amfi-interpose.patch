@@ -1,0 +1,24 @@
+Enable AMFI_DYLD_OUTPUT_ALLOW_LIBRARY_INTERPOSING (0x40) for allowlisted
+iPadOS owner compatibility dylibs (0xbf -> 0xff, macOS unchanged at 0xbf).
+
+Without bit 6 (0x40), dyld sets config.security.allowInterposing = false and
+silently drops all __DATA,__interpose / __AUTH_CONST,__interpose tuples from
+libunixnu_ios_auth_compat.dylib (SecItemAdd / SecItemUpdate),
+libunixnu_fairplay_store.dylib (SecItem* / MGCopyAnswer*), and
+libunixnu_fairplay_fp.dylib (pthread_create stack floor).
+
+diff --git a/security/mac_base.c b/security/mac_base.c
+--- a/security/mac_base.c
++++ b/security/mac_base.c
+@@ -1754,7 +1754,11 @@
+ 				if (cin == 0 && req.out_ptr != USER_ADDR_NULL &&
+ 				    copyin(req.out_ptr, &flags, sizeof(flags)) == 0) {
+ 					if (allow) {
++#if !XNU_TARGET_OS_OSX
++						flags |= 0xffULL;
++#else
+ 						flags |= 0xbfULL;
++#endif
+ 						(void)copyout(&flags, req.out_ptr, sizeof(flags));
+ 					}
+ 				}

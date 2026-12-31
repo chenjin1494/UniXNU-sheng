@@ -22,7 +22,6 @@
 extern "C" {
 int armcpu_spi_attach(uint32_t intid, bool edge, void (*fn)(void *), void *ctx, uint32_t *outCpu, uint64_t *outAffinity) __attribute__((weak_import));
 bool sheng_dp_dpu_is_active(void) __attribute__((weak_import));
-extern volatile int32_t native_dpu9_stats[8] __attribute__((weak_import));
 // ShengPanelPower.cpp (kern.unixnu_panel_bias_sleep): panel rails and reset across standby;
 // same board archive, so direct calls avoid adding GOT entries to kernel __DATA.
 int sheng_panel_power_wanted(int system_sleep);
@@ -64,15 +63,6 @@ struct StandbyState {
     uint32_t savedDsiCmdDmaCtrl[2];
     uint32_t savedDsiLaneCtrl[2];
     uint32_t savedCbcrMask;
-    sheng_disp_timing_regs baseTiming[2];
-
-    // Dynamic refresh rate state (120 / 144 / 90 Hz via NT36532E dynamic HFP + DCS FF/B2/B3).
-    uint32_t targetHz;
-    uint32_t activeHz;
-    uint32_t rateSwitches;
-    uint32_t rateFails;
-    int32_t  lastRateErr;
-    bool     rateBusy;
 
     // Worker coordination (protected by lock; thread_wakeup on &workEvent / &awakeEvent).
     uint32_t mode;          // runtime active mode (0..3)
@@ -109,9 +99,46 @@ struct StandbyState {
     sheng_disp_standby_audit cachedRow;
 };
 
-// Keep kernel __DATA.__bss minimal (12 bytes total).
+// Keep kernel __DATA.__bss minimal; gMmioReady starts at 1 (bootloader clocks active) until standby gates/sleeps.
 StandbyState *volatile gState;
 volatile uint32_t gStandbyWaitNeeded;
+volatile uint32_t gMmioReady = 1u;
+volatile uint32_t gClocksGating = 0u;
+volatile uint32_t gMmioUsers = 0u;
+
+inline void decMmioUsers() {
+    uint32_t cur = __atomic_load_n(&gMmioUsers, __ATOMIC_RELAXED);
+    while (cur > 0u && !__atomic_compare_exchange_n(
+                           &gMmioUsers, &cur, cur - 1u, true,
+                           __ATOMIC_RELEASE, __ATOMIC_RELAXED)) {
+    }
+}
+inline bool mmioEnter() {
+    if (__builtin_expect(__atomic_load_n(&gClocksGating, __ATOMIC_ACQUIRE) != 0u, 0)) {
+        return false;
+    }
+    __atomic_fetch_add(&gMmioUsers, 1u, __ATOMIC_SEQ_CST);
+    if (__builtin_expect(__atomic_load_n(&gClocksGating, __ATOMIC_SEQ_CST) != 0u, 0)) {
+        decMmioUsers();
+        return false;
+    }
+    return true;
+}
+inline void mmioExit() {
+    __asm__ volatile("dsb sy" ::: "memory");
+    decMmioUsers();
+}
+
+inline void syncMmioReadyLocked(const StandbyState *st) {
+    if (!st) return;
+    const bool sleeping = st->inSystemSleep ||
+        __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+    const bool hwReady = st->audit.mmio_ready != 0u &&
+        sheng_disp_cbcr_is_running(st->audit.mdp) != 0;
+    const int ready = sheng_disp_mmio_ready_state(
+        st->state, sleeping ? 1 : 0, st->clocksGated ? 1 : 0, hwReady ? 1u : 0u);
+    __atomic_store_n(&gMmioReady, ready ? 1u : 0u, __ATOMIC_RELEASE);
+}
 
 bool mapRegion(Region &r, uint64_t base, uint64_t size, IOOptionBits cache = kIOMapInhibitCache) {
     IODeviceMemory *mem = IODeviceMemory::withRange(base, size);
@@ -250,6 +277,7 @@ void sampleAuditLocked(StandbyState *st) {
     a.vblank_irqs = __atomic_load_n(&st->vblankIrqs, __ATOMIC_RELAXED);
     ++a.samples;
     if (a.stage == 1) a.stage = 2;
+    syncMmioReadyLocked(st);
 }
 
 bool captureBaselineIfNeeded(StandbyState *st) {
@@ -276,23 +304,6 @@ bool captureBaselineIfNeeded(StandbyState *st) {
         st->savedDsiClkCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CLK_CTRL));
         st->savedDsiCmdDmaCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL));
         st->savedDsiLaneCtrl[i] = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_LANE_CTRL));
-    }
-    const uint32_t intfOff[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
-    for (unsigned i = 0; i < 2; ++i) {
-        const uint32_t b = intfOff[i];
-        sheng_disp_timing_regs &t = st->baseTiming[i];
-        t.intf_hsync = rd32(st->mdp.va, b + SHENG_DISP_INTF_HSYNC_CTL);
-        t.intf_vsync_period = rd32(st->mdp.va, b + SHENG_DISP_INTF_VSYNC_PERIOD_F0);
-        t.intf_vsync_pw = rd32(st->mdp.va, b + SHENG_DISP_INTF_VSYNC_PW_F0);
-        t.intf_disp_vstart = rd32(st->mdp.va, b + SHENG_DISP_INTF_DISP_VSTART_F0);
-        t.intf_disp_vend = rd32(st->mdp.va, b + SHENG_DISP_INTF_DISP_VEND_F0);
-        t.intf_act_vstart = rd32(st->mdp.va, b + SHENG_DISP_INTF_ACT_VSTART_F0);
-        t.intf_act_vend = rd32(st->mdp.va, b + SHENG_DISP_INTF_ACT_VEND_F0);
-        t.intf_disp_hctl = rd32(st->mdp.va, b + SHENG_DISP_INTF_DISP_HCTL);
-        t.intf_config = rd32(st->mdp.va, b + SHENG_DISP_INTF_CONFIG);
-        t.intf_prog_fetch = rd32(st->mdp.va, b + SHENG_DISP_INTF_PROG_FETCH_START);
-        t.intf_prog_rot = rd32(st->mdp.va, b + SHENG_DISP_INTF_PROG_ROT_START);
-        t.dsi_total = rd32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_TOTAL));
     }
     st->savedCbcrMask = cbcrMask;
     st->audit.saved_cbcr_mask = cbcrMask;
@@ -388,49 +399,6 @@ bool sendDualDsiDcsShort(StandbyState *st, uint8_t dcsCmd, bool inVideoMode) {
     return sendDualDsiPacket(st, packet, sizeof packet, inVideoMode, dcsCmd);
 }
 
-// One 4-byte MIPI DCS short write (1 param, e.g. NT36532E FF 10 / B2 xx / B3 xx).
-bool sendDualDsiDcsShortParam(StandbyState *st, uint8_t dcsCmd, uint8_t param, bool inVideoMode) {
-    const uint32_t word = sheng_dsi_pack_dcs_short_u32(0u, dcsCmd, 1, param, 1);
-    uint8_t packet[4];
-    memcpy(packet, &word, sizeof packet);
-    return sendDualDsiPacket(st, packet, sizeof packet, inVideoMode, dcsCmd);
-}
-
-bool sendNt36532eRateDcs(StandbyState *st, uint32_t hz, bool inVideoMode) {
-    struct sheng_disp_dcs_rate_cmd p;
-    if (!sheng_disp_rate_params(hz, &p)) return false;
-    if (!sendDualDsiDcsShortParam(st, 0xffu, 0x10u, inVideoMode)) return false;
-    if (!sendDualDsiDcsShortParam(st, 0xfbu, 0x01u, inVideoMode)) return false;
-    if (!sendDualDsiDcsShortParam(st, 0xb2u, p.b2, inVideoMode)) return false;
-    if (!sendDualDsiDcsShortParam(st, 0xb3u, p.b3, inVideoMode)) return false;
-    return true;
-}
-
-void programTimingRegs(StandbyState *st, const sheng_disp_timing_regs regs[2]) {
-    const uint32_t intfOff[2] = {SHENG_DISP_INTF1_OFF, SHENG_DISP_INTF2_OFF};
-    for (unsigned i = 0; i < 2; ++i) {
-        wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_TOTAL), regs[i].dsi_total);
-        const uint32_t b = intfOff[i];
-        wr32(st->mdp.va, b + SHENG_DISP_INTF_HSYNC_CTL, regs[i].intf_hsync);
-        wr32(st->mdp.va, b + SHENG_DISP_INTF_VSYNC_PERIOD_F0, regs[i].intf_vsync_period);
-        wr32(st->mdp.va, b + SHENG_DISP_INTF_VSYNC_PW_F0, regs[i].intf_vsync_pw);
-        wr32(st->mdp.va, b + SHENG_DISP_INTF_DISP_VSTART_F0, regs[i].intf_disp_vstart);
-        wr32(st->mdp.va, b + SHENG_DISP_INTF_DISP_VEND_F0, regs[i].intf_disp_vend);
-        if (st->baseTiming[i].intf_act_vstart != 0u) {
-            wr32(st->mdp.va, b + SHENG_DISP_INTF_ACT_VSTART_F0, regs[i].intf_act_vstart);
-        }
-        if (st->baseTiming[i].intf_act_vend != 0u) {
-            wr32(st->mdp.va, b + SHENG_DISP_INTF_ACT_VEND_F0, regs[i].intf_act_vend);
-        }
-        if (st->baseTiming[i].intf_prog_fetch != 0u) {
-            wr32(st->mdp.va, b + SHENG_DISP_INTF_PROG_FETCH_START, regs[i].intf_prog_fetch);
-        }
-        if (st->baseTiming[i].intf_prog_rot != 0u) {
-            wr32(st->mdp.va, b + SHENG_DISP_INTF_PROG_ROT_START, regs[i].intf_prog_rot);
-        }
-    }
-}
-
 // ShengPanelPower.cpp's sender for the cold power-up: LP command mode, both links; 0 when sent.
 int panelSend(void *ctx, const uint8_t *packet, uint32_t bytes) {
     return sendDualDsiPacket(static_cast<StandbyState *>(ctx), packet, bytes, false, packet[2] & 0x3fu) ? 0 : -1;
@@ -447,6 +415,16 @@ void dsiSwReset(StandbyState *st, unsigned i) {
 
 bool gateDispCcClocks(StandbyState *st) {
     const uintptr_t cc = st->dispCc.va;
+    __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gClocksGating, 1u, __ATOMIC_SEQ_CST);
+    for (unsigned wait = 0; wait < 50u && __atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) != 0u; ++wait) {
+        IOSleep(1);
+    }
+    if (__atomic_load_n(&gMmioUsers, __ATOMIC_ACQUIRE) != 0u) {
+        __atomic_store_n(&gClocksGating, 0u, __ATOMIC_SEQ_CST);
+        st->audit.last_err = -25;
+        return false;
+    }
     unsigned gatedCount = 0;
     for (unsigned idx = 0; idx < SHENG_DISP_CC_GATE_COUNT; ++idx) {
         if ((st->savedCbcrMask & (1u << idx)) == 0u) continue;
@@ -461,12 +439,19 @@ bool gateDispCcClocks(StandbyState *st) {
             ++st->audit.clk_fail;
             st->audit.last_err = -(int32_t)(0x300 + idx);
             // Roll back already-gated branches immediately in reverse order.
+            bool rbOk = true;
             for (int r = (int)idx; r >= 0; --r) {
                 if ((st->savedCbcrMask & (1u << (unsigned)r)) == 0u) continue;
                 const uint32_t rreg = sheng_disp_cc_gate_reg((unsigned)r);
                 wr32(cc, rreg, rd32(cc, rreg) | SHENG_DISP_CC_CBCR_ENABLE);
-                for (unsigned p = 0; p < 500 && (rd32(cc, rreg) & SHENG_DISP_CC_CBCR_CLK_OFF); ++p) IODelay(20);
+                bool on = false;
+                for (unsigned p = 0; p < 500; ++p) {
+                    if ((rd32(cc, rreg) & SHENG_DISP_CC_CBCR_CLK_OFF) == 0u) { on = true; break; }
+                    IODelay(20);
+                }
+                if (!on) rbOk = false;
             }
+            if (rbOk) __atomic_store_n(&gClocksGating, 0u, __ATOMIC_SEQ_CST);
             return false;
         }
         ++gatedCount;
@@ -500,6 +485,7 @@ bool ungateDispCcClocks(StandbyState *st) {
         }
     }
     st->clocksGated = false;
+    if (allOk) __atomic_store_n(&gClocksGating, 0u, __ATOMIC_SEQ_CST);
     st->audit.clk_ungates += ungatedCount;
     return allOk;
 }
@@ -593,33 +579,11 @@ void vblankResume(StandbyState *st) {
 
 void restoreDsiVideoRegs(StandbyState *st) {
     if (!st || !st->baselineSaved) return;
-    // Bonded Dual-DSI: restore slave (DSI1) before master (DSI0).
-    for (int i = 1; i >= 0; --i) {
+    for (unsigned i = 0; i < 2; ++i) {
         if (!st->dsi[i].va) continue;
         wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
         wr32(st->dsi[i].va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
     }
-}
-
-// Re-arms DPU 9.0 CTL_0 before re-enabling INTF_1/INTF_2 video timing engines.
-// In SM8550 DPU 9.0 (CTL_ACTIVE_CFG), clearing INTF_TIMING_EN stops the active video
-// transfer; without CTL_INTF_FLUSH + CTL_PERIPH_FLUSH + CTL_FLUSH + CTL_START before
-// INTF_TIMING_EN=1, INTF frame_count resumes ticking while CTL_0 stays idle and never
-// clears subsequent CTL_FLUSH writes (forcing 50 ms latch timeouts on direct scanout).
-void kickCtl0Start(StandbyState *st) {
-    if (!st || !st->mdp.va) return;
-    const uint32_t ctl = SHENG_DISP_CTL0_OFF;
-    uint32_t intfMask = rd32(st->mdp.va, ctl + SHENG_DISP_CTL_INTF_ACTIVE);
-    if ((intfMask & SHENG_DISP_CTL_INTF_1_2_MASK) == 0u) {
-        intfMask = SHENG_DISP_CTL_INTF_1_2_MASK;
-    }
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_INTF_FLUSH, intfMask);
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_PERIPH_FLUSH, intfMask);
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_FLUSH,
-         SHENG_DISP_CTL_FLUSH_CTL | SHENG_DISP_CTL_FLUSH_PERIPH | SHENG_DISP_CTL_FLUSH_INTF);
-    __asm__ volatile("dsb sy" ::: "memory");
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_START, 1u);
-    __asm__ volatile("dsb sy" ::: "memory");
 }
 
 void setupDsiLpCmd(StandbyState *st) {
@@ -751,17 +715,6 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
         }
     }
 
-    // 2c. Re-apply non-120 Hz NT36532E rate DCS + DPU/DSI HFP timing before SLEEP_OUT/DISPLAY_ON
-    //     so 144 Hz / 90 Hz survives both soft standby and cold bias-off panel re-init.
-    if (!panelInitFailed && st->targetHz != 120u) {
-        sheng_disp_timing_regs next[2];
-        if (sheng_disp_compute_timing_for_hz(&st->baseTiming[0], st->targetHz, &next[0]) &&
-            sheng_disp_compute_timing_for_hz(&st->baseTiming[1], st->targetHz, &next[1])) {
-            (void)sendNt36532eRateDcs(st, st->targetHz, false);
-            programTimingRegs(st, next);
-        }
-    }
-
     // 3. Send Dual-DSI LP DCS 0x11 (SLEEP_OUT) -> 120 ms -> 0x29 (DISPLAY_ON) -> 20 ms only when panel is initialized.
     if (!panelInitFailed) {
         if (!sendDualDsiDcsShort(st, SHENG_MIPI_DCS_EXIT_SLEEP_MODE, false)) {
@@ -779,23 +732,22 @@ bool executeExitStandby(StandbyState *st, bool finalRestore) {
         return false;
     }
 
-    // 4. Switch Dual-DSI back to exact bootloader video+cmd mode (0x1f7), slave (DSI1) before master (DSI0).
+    // 4. Switch Dual-DSI back to exact bootloader video+cmd mode (0x1f7).
     for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), sheng_dsi_ctrl_paused(st->savedDsiCtrl[i]));
     }
     IODelay(50);
-    for (int i = 1; i >= 0; --i) {
+    for (unsigned i = 0; i < 2; ++i) {
         const uintptr_t va = st->dsi[i].va;
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CMD_DMA_CTRL), st->savedDsiCmdDmaCtrl[i]);
         wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_CTRL), st->savedDsiCtrl[i]);
     }
 
-    // 5. Re-enable DPU INTF_2 (slave) then INTF_1 (master) timing engines and confirm frame counter advancing.
+    // 5. Re-enable DPU INTF_1 & INTF_2 timing engines and confirm active + frame counter advancing.
     const uint32_t fcBefore = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
-    kickCtl0Start(st);
-    wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
     wr32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
+    wr32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_TIMING_EN, 1u);
     bool intfStarted = false;
     for (unsigned ms = 0; ms < 40; ++ms) {
         const uint32_t s1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS);
@@ -862,6 +814,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
                 }
                 st->state = d.next_state;
                 __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
                 actionForSystemSleep = sysSleeping;
                 action = d.action;
                 break;
@@ -869,6 +822,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (d.action == SHENG_DISP_ACTION_EXIT_SOFT || d.action == SHENG_DISP_ACTION_EXIT_CLKGATE ||
                 d.action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) {
                 st->state = d.next_state;
+                syncMmioReadyLocked(st);
                 actionFinalRestore = (d.action == SHENG_DISP_ACTION_ABORT_TO_AWAKE) ||
                     (st->audit.consec_timeouts + 1u >= SHENG_DISP_STANDBY_MAX_TIMEOUTS);
                 action = d.action;
@@ -877,6 +831,7 @@ void standbyWorkerThread(void *arg, wait_result_t) {
             if (d.next_state == SHENG_DISP_STATE_FAULTED && st->state != SHENG_DISP_STATE_FAULTED) {
                 st->state = SHENG_DISP_STATE_FAULTED;
                 __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+                syncMmioReadyLocked(st);
                 thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
             }
             assert_wait(reinterpret_cast<event_t>(&st->workEvent), THREAD_UNINT);
@@ -970,100 +925,15 @@ bool standbyWaitAwakeSlow() {
     IOLockUnlock(st->lock);
     return canFlip;
 }
-
-void waitDsi0VideoDone(StandbyState *st) {
-    const uintptr_t va = st->dsi[0].va;
-    const uint32_t intr = rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL));
-    wr32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL),
-         sheng_dsi_intr_clear_word(intr, SHENG_DSI_IRQ_VIDEO_DONE));
-    for (unsigned wait = 0; wait < 200; ++wait) {
-        if (rd32(va, sheng_dsi_reg_off(SHENG_DSI_XML_INTR_CTRL)) & SHENG_DSI_IRQ_VIDEO_DONE) {
-            break;
-        }
-        IODelay(100);
-    }
-}
-
-void flushCtl0TimingInPlace(StandbyState *st) {
-    const uint32_t ctl = SHENG_DISP_CTL0_OFF;
-    uint32_t intfMask = rd32(st->mdp.va, ctl + SHENG_DISP_CTL_INTF_ACTIVE);
-    if ((intfMask & SHENG_DISP_CTL_INTF_1_2_MASK) == 0u) {
-        intfMask = SHENG_DISP_CTL_INTF_1_2_MASK;
-    }
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_INTF_FLUSH, intfMask);
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_PERIPH_FLUSH, intfMask);
-    wr32(st->mdp.va, ctl + SHENG_DISP_CTL_FLUSH,
-         SHENG_DISP_CTL_FLUSH_CTL | SHENG_DISP_CTL_FLUSH_PERIPH | SHENG_DISP_CTL_FLUSH_INTF);
-    __asm__ volatile("dsb sy" ::: "memory");
-}
-
-// Zero-teardown in-video-mode Dynamic HFP (DFPS) refresh-rate switch for NT36532E Dual-DSI:
-// Never stops INTF_1/2, never clears VID_MODE_EN, never soft-resets DSI0/1, never sends
-// 0x28/0x10/0x11/0x29, and never asserts CTL_START — preserving UEFI's Dual-DSI/DSC lock.
-int applyRefreshRateHw(StandbyState *st, uint32_t hz) {
-    if (!st || !st->mdp.va || !st->dsi[0].va || !st->dsi[1].va || !st->dmaBuf) return -1;
-    if (!captureBaselineIfNeeded(st)) return -2;
-    sheng_disp_timing_regs next[2];
-    if (!sheng_disp_compute_timing_for_hz(&st->baseTiming[0], hz, &next[0]) ||
-        !sheng_disp_compute_timing_for_hz(&st->baseTiming[1], hz, &next[1])) {
-        return -3;
-    }
-
-    vblankSuspend(st);
-
-    // 1. Send NT36532E rate-switch DCS sequence (FF 10, FB 01, B2, B3) in video-mode BLLP.
-    const bool dcsOk = sendNt36532eRateDcs(st, hz, true);
-    restoreDsiVideoRegs(st);
-    if (!dcsOk) {
-        IOLog("sheng disp rate: DCS switch to %u Hz failed, keeping previous timing\n", hz);
-        vblankResume(st);
-        return -5;
-    }
-
-    // 2. Sync to DSI0 EOF (VFP blanking) and update DSI_TOTAL + INTF_1/2 HFP + PROG_FETCH in-place.
-    waitDsi0VideoDone(st);
-    const uint32_t fcBefore = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
-    programTimingRegs(st, next);
-    __asm__ volatile("dsb sy" ::: "memory");
-    flushCtl0TimingInPlace(st);
-
-    // 3. Confirm both INTF_1 and INTF_2 stay active and frame counter advances.
-    bool intfStarted = false;
-    for (unsigned ms = 0; ms < 40; ++ms) {
-        const uint32_t s1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_STATUS);
-        const uint32_t s2 = rd32(st->mdp.va, SHENG_DISP_INTF2_OFF + SHENG_DISP_INTF_STATUS);
-        const uint32_t fc = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
-        if ((s1 & SHENG_DISP_INTF_STATUS_ACTIVE) && (s2 & SHENG_DISP_INTF_STATUS_ACTIVE) && fc != fcBefore) {
-            intfStarted = true;
-            break;
-        }
-        IOSleep(1);
-    }
-    if (!intfStarted && hz != 120u) {
-        IOLog("sheng disp rate: INTF stalled at %u Hz (fc=%u), rolling back to 120 Hz\n", hz, fcBefore);
-        (void)sendNt36532eRateDcs(st, 120u, true);
-        restoreDsiVideoRegs(st);
-        waitDsi0VideoDone(st);
-        programTimingRegs(st, st->baseTiming);
-        __asm__ volatile("dsb sy" ::: "memory");
-        flushCtl0TimingInPlace(st);
-        vblankResume(st);
-        return -6;
-    }
-
-    vblankResume(st);
-    return 0;
-}
 } // namespace
 
 extern "C" void sheng_display_standby_probe(void) {
     if (__atomic_load_n(&gState, __ATOMIC_ACQUIRE) != nullptr) return;
-    unsigned mode = 0, vblankEn = 0, dpLevel = 0, dispHz = 0;
+    unsigned mode = 0, vblankEn = 0, dpLevel = 0;
     (void)PE_parse_boot_argn("disp-standby", &mode, sizeof mode);
     (void)PE_parse_boot_argn("dpu-vblank", &vblankEn, sizeof vblankEn);
     (void)PE_parse_boot_argn("dp", &dpLevel, sizeof dpLevel);
-    (void)PE_parse_boot_argn("display-hz", &dispHz, sizeof dispHz);
-    if (mode == 0u && vblankEn == 0u && dpLevel < 3u && dispHz == 0u) return;
+    if (mode == 0u && vblankEn == 0u && dpLevel < 3u) return;
     if (mode > SHENG_DISP_MODE_MAX) mode = SHENG_DISP_MODE_MAX;
 
     StandbyState *st = static_cast<StandbyState *>(IOMallocData(sizeof(StandbyState)));
@@ -1072,8 +942,6 @@ extern "C" void sheng_display_standby_probe(void) {
     st->audit.requested_mode = mode;
     st->mode = mode;
     st->state = SHENG_DISP_STATE_AWAKE;
-    st->targetHz = 120u;
-    st->activeHz = 120u;
     st->lock = IOLockAlloc();
     if (!st->lock) {
         st->audit.stage = -1;
@@ -1147,16 +1015,6 @@ extern "C" void sheng_display_standby_probe(void) {
     }
 
     __atomic_store_n(&gState, st, __ATOMIC_RELEASE);
-
-    if (dispHz == 144u || dispHz == 90u) {
-        const int rc = sheng_display_set_refresh_rate(dispHz);
-        IOLog("sheng disp rate: boot display-hz=%u rc=%d active=%u\n",
-              dispHz, rc, st->activeHz);
-    } else if (dispHz == 120u && st->lock) {
-        IOLockLock(st->lock);
-        (void)captureBaselineIfNeeded(st);
-        IOLockUnlock(st->lock);
-    }
 }
 
 extern "C" int sheng_display_standby_control(int set, int value) {
@@ -1177,11 +1035,13 @@ extern "C" int sheng_display_standby_control(int set, int value) {
         st->offRequestedAt = 0;
         if (st->state == SHENG_DISP_STATE_AWAKE && !st->inSystemSleep) {
             __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
+            syncMmioReadyLocked(st);
         }
     } else if (st->state == SHENG_DISP_STATE_FAULTED) {
         // Explicit root sysctl write resets faulted state for a fresh test.
         st->audit.consec_timeouts = 0u;
         st->state = SHENG_DISP_STATE_AWAKE;
+        syncMmioReadyLocked(st);
     }
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     IOLockUnlock(st->lock);
@@ -1218,6 +1078,30 @@ extern "C" bool sheng_display_standby_wait_awake(void) {
     return standbyWaitAwakeSlow();
 }
 
+// Lock-free, side-effect-free hardware MMIO readiness check for display flip/MMIO callers.
+// Never locks, sleeps, or clears wantOff. With disp-standby=0 the display clocks stay alive
+// during system sleep, so report the hardware as ready and let the last display-sleep swap
+// retire instead of stalling CoreAnimation for its 5 s SwapWait timeout. In standby modes the
+// sleep quiesce clears gMmioReady and arms gStandbyWaitNeeded before gating clocks.
+extern "C" bool sheng_display_standby_mmio_ready(void) {
+    if (__builtin_expect(__atomic_load_n(&gMmioReady, __ATOMIC_ACQUIRE) == 0u, 0)) return false;
+    if (__builtin_expect(__atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u, 0))
+        return __atomic_load_n(&gStandbyWaitNeeded, __ATOMIC_ACQUIRE) == 0u;
+    return true;
+}
+
+extern "C" bool sheng_display_standby_clocks_gated(void) {
+    return __atomic_load_n(&gClocksGating, __ATOMIC_ACQUIRE) != 0u;
+}
+
+extern "C" bool sheng_display_standby_mmio_enter(void) {
+    return mmioEnter();
+}
+
+extern "C" void sheng_display_standby_mmio_exit(void) {
+    mmioExit();
+}
+
 extern "C" void sheng_display_standby_sleep_quiesce(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     if (!st || !st->lock || !st->workerStarted) return;
@@ -1232,6 +1116,7 @@ extern "C" void sheng_display_standby_sleep_quiesce(void) {
     }
     st->inSystemSleep = true;
     __atomic_store_n(&gStandbyWaitNeeded, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gMmioReady, 0u, __ATOMIC_RELEASE);
     thread_wakeup(reinterpret_cast<event_t>(&st->awakeEvent));
     thread_wakeup(reinterpret_cast<event_t>(&st->workEvent));
     while (st->state != SHENG_DISP_STATE_ASLEEP && st->state != SHENG_DISP_STATE_FAULTED) {
@@ -1258,6 +1143,7 @@ extern "C" void sheng_display_standby_wake_async(void) {
     if (!st || !st->lock || !st->workerStarted) return;
     IOLockLock(st->lock);
     st->inSystemSleep = false;
+    syncMmioReadyLocked(st);
     if (st->state == SHENG_DISP_STATE_AWAKE && !st->wantOff) {
         __atomic_store_n(&gStandbyWaitNeeded, 0u, __ATOMIC_RELEASE);
     } else if (st->state != SHENG_DISP_STATE_AWAKE) {
@@ -1322,141 +1208,6 @@ extern "C" uint32_t sheng_ext_vblank_count(void) {
 extern "C" uint32_t sheng_ext_underrun_count(void) {
     StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
     return st ? __atomic_load_n(&st->extUnderrunCount, __ATOMIC_ACQUIRE) : 0u;
-}
-
-extern "C" int sheng_display_set_refresh_rate(uint32_t hz) {
-    struct sheng_disp_dcs_rate_cmd p;
-    if (!sheng_disp_rate_params(hz, &p)) return -2;
-    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock || !st->active || !st->dmaBuf) return -1;
-    IOLockLock(st->lock);
-    if (st->rateBusy || st->clocksGated || st->state != SHENG_DISP_STATE_AWAKE) {
-        IOLockUnlock(st->lock);
-        return -3;
-    }
-    if (st->activeHz == hz && st->baselineSaved) {
-        st->targetHz = hz;
-        IOLockUnlock(st->lock);
-        return 0;
-    }
-    st->rateBusy = true;
-    IOLockUnlock(st->lock);
-
-    const int rc = applyRefreshRateHw(st, hz);
-
-    IOLockLock(st->lock);
-    st->rateBusy = false;
-    if (rc == 0) {
-        st->targetHz = hz;
-        st->activeHz = hz;
-        ++st->rateSwitches;
-        st->lastRateErr = 0;
-        sampleAuditLocked(st);
-        st->cachedRow = st->audit;
-    } else {
-        ++st->rateFails;
-        st->lastRateErr = rc;
-        if (rc == -6) {
-            st->targetHz = 120u;
-            st->activeHz = 120u;
-        }
-    }
-    IOLockUnlock(st->lock);
-    return rc;
-}
-
-extern "C" uint32_t sheng_display_get_refresh_rate(void) {
-    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st) return 120u;
-    return st->activeHz ? st->activeHz : 120u;
-}
-
-extern "C" unsigned sheng_display_timing_info(char *buf, unsigned size) {
-    if (!buf || size == 0u) return 0u;
-    StandbyState *st = __atomic_load_n(&gState, __ATOMIC_ACQUIRE);
-    if (!st || !st->lock || !st->active || !st->mdp.va || !st->dsi[0].va) {
-        int n = snprintf(buf, size, "uninitialized");
-        return n > 0 ? ((unsigned)n >= size ? size - 1u : (unsigned)n) : 0u;
-    }
-    IOLockLock(st->lock);
-    const bool readable = !st->clocksGated && st->state == SHENG_DISP_STATE_AWAKE;
-    uint32_t activeHz = st->activeHz, targetHz = st->targetHz;
-    uint32_t sw = st->rateSwitches, fail = st->rateFails;
-    int32_t err = st->lastRateErr;
-    const sheng_disp_timing_regs base0 = st->baseTiming[0];
-    const bool hasBase = st->baselineSaved;
-    uint32_t hs = 0, vp = 0, pw = 0, vs = 0, ve = 0, dsiTot = 0, fc0 = 0, fc1 = 0;
-    uint32_t ctlFlush = 0, ctlIntf = 0, ctlFetch = 0, pf = 0, cfg = 0;
-    uint32_t i2Hs = 0, i2Vp = 0, i2Vs = 0, i2Ve = 0, i2Pf = 0, i2Cfg = 0, i1Sl = 0, i2Sl = 0;
-    uint32_t dsi1Tot = 0, ctlMaster = 0, ctlDsc = 0, ctlM3d = 0;
-    uint64_t t0 = 0, t1 = 0;
-    if (readable) {
-        const uint32_t b = SHENG_DISP_INTF1_OFF;
-        const uint32_t b2 = SHENG_DISP_INTF2_OFF;
-        hs = rd32(st->mdp.va, b + SHENG_DISP_INTF_HSYNC_CTL);
-        vp = rd32(st->mdp.va, b + SHENG_DISP_INTF_VSYNC_PERIOD_F0);
-        pw = rd32(st->mdp.va, b + SHENG_DISP_INTF_VSYNC_PW_F0);
-        vs = rd32(st->mdp.va, b + SHENG_DISP_INTF_DISP_VSTART_F0);
-        ve = rd32(st->mdp.va, b + SHENG_DISP_INTF_DISP_VEND_F0);
-        pf = rd32(st->mdp.va, b + SHENG_DISP_INTF_PROG_FETCH_START);
-        cfg = rd32(st->mdp.va, b + SHENG_DISP_INTF_CONFIG);
-        i1Sl = rd32(st->mdp.va, b + SHENG_DISP_INTF_SPLIT_LINK);
-        i2Hs = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_HSYNC_CTL);
-        i2Vp = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_VSYNC_PERIOD_F0);
-        i2Vs = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_DISP_VSTART_F0);
-        i2Ve = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_DISP_VEND_F0);
-        i2Pf = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_PROG_FETCH_START);
-        i2Cfg = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_CONFIG);
-        i2Sl = rd32(st->mdp.va, b2 + SHENG_DISP_INTF_SPLIT_LINK);
-        dsiTot = rd32(st->dsi[0].va, sheng_dsi_reg_off(SHENG_DSI_XML_TOTAL));
-        dsi1Tot = st->dsi[1].va ? rd32(st->dsi[1].va, sheng_dsi_reg_off(SHENG_DSI_XML_TOTAL)) : 0u;
-        ctlFlush = rd32(st->mdp.va, SHENG_DISP_CTL0_OFF + SHENG_DISP_CTL_FLUSH);
-        ctlIntf = rd32(st->mdp.va, SHENG_DISP_CTL0_OFF + SHENG_DISP_CTL_INTF_ACTIVE);
-        ctlFetch = rd32(st->mdp.va, SHENG_DISP_CTL0_OFF + SHENG_DISP_CTL_FETCH_ACTIVE);
-        ctlMaster = rd32(st->mdp.va, SHENG_DISP_CTL0_OFF + SHENG_DISP_CTL_INTF_MASTER);
-        ctlDsc = rd32(st->mdp.va, SHENG_DISP_CTL0_OFF + SHENG_DISP_CTL_DSC_ACTIVE);
-        ctlM3d = rd32(st->mdp.va, SHENG_DISP_CTL0_OFF + SHENG_DISP_CTL_MERGE_3D_ACTIVE);
-        fc0 = rd32(st->mdp.va, b + SHENG_DISP_INTF_FRAME_COUNT);
-        t0 = mach_absolute_time();
-    }
-    IOLockUnlock(st->lock);
-
-    uint32_t measuredMhz = 0u;
-    if (readable) {
-        IOSleep(100);
-        IOLockLock(st->lock);
-        if (!st->clocksGated && st->state == SHENG_DISP_STATE_AWAKE) {
-            fc1 = rd32(st->mdp.va, SHENG_DISP_INTF1_OFF + SHENG_DISP_INTF_FRAME_COUNT);
-            t1 = mach_absolute_time();
-        }
-        IOLockUnlock(st->lock);
-        if (t1 > t0 && fc1 > fc0) {
-            uint64_t dtNs = 0;
-            absolutetime_to_nanoseconds(t1 - t0, &dtNs);
-            if (dtNs > 0) {
-                measuredMhz = static_cast<uint32_t>((static_cast<uint64_t>(fc1 - fc0) * 1000000000000ull) / dtNs);
-            }
-        }
-    }
-    int32_t dpu9Reg = 0, dpu9Pres = 0, dpu9Fast = 0, dpu9Full = 0, dpu9Lat = 0;
-    if (&native_dpu9_stats != nullptr) {
-        dpu9Reg = native_dpu9_stats[0];
-        dpu9Pres = native_dpu9_stats[1];
-        dpu9Fast = native_dpu9_stats[2];
-        dpu9Full = native_dpu9_stats[3];
-        dpu9Lat = native_dpu9_stats[4];
-    }
-    (void)hasBase; (void)pw; (void)vs; (void)ve; (void)cfg; (void)i1Sl;
-    (void)i2Vs; (void)i2Ve; (void)i2Cfg; (void)i2Sl; (void)ctlFetch;
-    int n = snprintf(buf, size,
-        "hz=%u/%u mhz=%u sw=%u/%u e=%d i1=%x/%u/%u i2=%x/%u/%u dsi=%x/%x ctl=%x/%x/%x/%x/%x dpu9=%d/%d/%d/%d/%d b=%u/%u",
-        activeHz, targetHz, measuredMhz, sw, fail, err,
-        hs, vp, pf, i2Hs, i2Vp, i2Pf,
-        dsiTot, dsi1Tot,
-        ctlFlush, ctlIntf, ctlMaster, ctlDsc, ctlM3d,
-        dpu9Reg, dpu9Pres, dpu9Fast, dpu9Full, dpu9Lat,
-        base0.intf_vsync_period, base0.intf_prog_fetch);
-    return n > 0 ? ((unsigned)n >= size ? size - 1u : (unsigned)n) : 0u;
 }
 
 extern "C" unsigned sheng_display_standby_diag_row(unsigned index, char *row, unsigned size) {

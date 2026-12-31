@@ -74,11 +74,15 @@ OSData *answer(enum sheng_fp_answer kind)
         return ready;
     }
     if (kind == SHENG_FP_PRODUCT_ID) {
+#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         OSData *made = OSData::withBytes(sheng_fp_product_id, sizeof sheng_fp_product_id);
         if (made && !OSCompareAndSwapPtr(nullptr, made, (void *volatile *)&gAnswer[kind])) {
             made->release();
         }
         return gAnswer[kind];
+#else
+        return nullptr;
+#endif
     }
     uint64_t chip = 0;
     if (!chipId(&chip)) {

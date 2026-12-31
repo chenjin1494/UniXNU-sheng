@@ -6,7 +6,7 @@
 "description" = "Xiaomi Pad 6S Pro"
 "kit" = "sheng"
 "soc_source" = "sm8550"
-"os_profile" = "ipados-27.0.1-24A446"
+"os_profile" = "ipados-27.3.1-24C101"
 
 ["arch"]
 # Default 16 KiB CPU + 4 KiB GPU hybrid mode for sheng (4 KiB CPU stays optional via *_4k_defconfig).
@@ -86,12 +86,12 @@
 "dram_size" = "0x80000000"
 "skip_setup_tool" = "scripts/seed-data-skip-setup.py"
 "panic_screen" = true
-"kernel_args" = ["-v", "serial=3", "debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-cpu-present=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "adsp=2", "audio=4", "wifi=5", "log-wifi=1", "bluetooth=1", "backlight=1", "cpufreq=4", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "fb-half=2", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "gpu-dcvs=1", "disable-watchdogd=1", "lite=1", "gpu-addon=1", "usb=1", "appsync=1", "window-auto=0", "vm_compression_limit=163840"]
+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "adsp=2", "audio=4", "wifi=5", "bluetooth=1", "backlight=1", "cpufreq=4", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-half=2", "dpu-scanout=2", "no-lc=1", "vsync=120", "vsync-fixed=1", "gpu-dcvs=1", "lite=1", "gpu-addon=1", "usb=1", "timebase-hz=24000000", "ca-triple-buffer=1", "ci-mps=0", "vmm-hide=!SpringBoard,launchd,watchdogd,thermalmonitord,powerd,amfid,mediaserverd,runningboardd,installd,logd,syslogd,cameracaptured", "retail-version=1", "hide-bootargs=1", "jb=0", "appsync=1", "fingerprint=1", "xnusu=1"]
 
 [payload.runtime]
 tool = "scripts/build-boot-runtime.py"
 target = "ios27"
-build = "24A446"
+build = "24C101"
 gpu_backend = "native"
 data_gib = 215
 skip_setup = true
@@ -102,26 +102,34 @@ wifi_tool = "scripts/build-wifi-userspace.py"
 wifi_target = "ios27"
 wifi_launchd_cache = true
 # Device firmware the board extracted (proprietary-files.txt), staged as data under the addon's firmware/ prefix.
-firmware_tools = ["scripts/stage-video-firmware.py"]
+firmware_tools = ["scripts/stage-video-firmware.py", "scripts/stage-fingerprint-firmware.py"]
 wifi_bin_prefix = "wifi-bin"
 bluetooth_tool = "scripts/build-bluetooth-userspace.py"
 bluetooth_target = "ios27"
+fingerprint = true
 appsync = true
 apple_auth_compat = true
+ssh_debug = true
+extra_daemons = ["configs/daemons/org.unixnu.xnusud.plist"]
 
 [payload.runtime.launchd_job_environment."com.apple.iconservices.iconservicesagent"]
 FORCE_SOFTWARE_RENDERER = "0"
-CI_ENABLE_METAL_GPU = "0"
+CI_ENABLE_METAL_GPU = "1"
+CI_ENABLE_MPS = "0"
 
 ["payload"."install"]
 "title" = "Install and boot"
 "confirm" = "ERASE all iPadOS user data and install again?"
 "confirm_titles" = ["Erase Data, skip Hello, boot", "Erase Data, show Hello, boot"]
-"confirm_args" = ["data-reset=1", "data-reset=2"]
+"confirm_args" = ["data-reset=1 aks-data-identity=2", "data-reset=2 aks-data-identity=2"]
 
 ["payload"."adt"]
 "chip_id" = "8142"
-"owned_memory_size" = "0x130000000"
+"owned_memory_size" = "0x180000000"
+"owned_memory_excluded_ranges" = 64
+"loader_inputs" = true
+"owned_memory_outside_ranges" = 64
+"owned_memory_outside_reserved" = ["0xd0000000:0x70000"]
 "packed_data_ramdisk" = true
 "persistent_data" = true
 "unique_chip_id" = "required"
@@ -174,10 +182,10 @@ ramdisk_max_bytes = 199229440
 ["adt"."product"]
 
 ["adt"."product"."string"]
-"model" = "J120AP"
+"model" = "J820AP"
 # The chip's name: XNU's machdep.cpu.brand_string, and "Chip" in macOS's About page and System Information. A name only: hw.cpufamily stays
 # unknown, so that nothing takes this for an Apple chip with Apple's instructions.
-"product-soc-name" = "Snapdragon 8 Gen 2"
+"product-soc-name" = "Apple M4"
 "artwork-display-gamut" = "sRGB"
 
 
@@ -196,6 +204,9 @@ ramdisk_max_bytes = 199229440
 # vnode jetsam then kills daemons several times a second. XNU reads this value before it clips.
 # 32768 saves ~110-180 MiB wired while staying well above desktop ~2k-30k active vnodes.
 "kern.maxvnodes" = 32768
+# No AppleEffaceableStorage kext: tell keybagd to save/load /private/var/keybags/*.kb directly
+# via atomic rename + F_FULLFSYNC instead of failing with "Can't find EffaceableStorage kext!".
+"no-effaceable-storage" = 1
 
 
 
@@ -223,6 +234,7 @@ ramdisk_max_bytes = 199229440
 
 ["package"."defconfig"]
 "macos-27.3-26C5035r" = "sheng_macos_defconfig"
+"ipados-27.3.1-24C101" = "sheng_ipados27_defconfig"
 "ipados-27.0.1-24A446" = "sheng_ipados27_defconfig"
 "ipados-26.5.2-23F84" = "sheng_ipados26_defconfig"
 "ipados-17.7.11-21H461" = "sheng_defconfig"
@@ -265,34 +277,84 @@ ramdisk_max_bytes = 199229440
 ["os_overrides"."ipados-26.5.2-23F84"]
 "remove" = ["payload.install", "payload.root_policies", "payload.runtime", "kernel.prelink.roots", "kernel.embedded_components"]
 
+["os_overrides"."ipados-27.3.1-24C101"."payload"]
+# Signed-text fixup applied after code-signing validation (patches/xnu-12377/native-text-fixup.patch):
+# UniXNU-uke pattern for physical landscape panels (3048x2032) with iPadOS upright semantics (display-rotation=270):
+# 1. QuartzCore MetalContext::get_surface (24C101 dyld_shared_cache_arm64e.01 +0x3f8a61c): nop `tbnz w8, #2, 0x3f8a82c`
+#    so render targets stay on the physical panel axes (3048x2032) while QuartzCore applies display-rotation in scene
+#    transforms. Removes the prior FIX-13 MobileGestalt/SpringBoardHome landscape overrides.
+# 2. UVCExtension -[UVCExtensionProvider activate] (24C101 dyld_shared_cache_arm64e.71 +0x7843644): nop `cbz w0, +0x44`
+#    after MGGetBoolAnswer("BWoQXWXYITrPRpFyc9xTLw" / DeviceSupportsUSBTypeC), which checks for an Apple IOAccessoryManager
+#    USB-C node absent on SM8550, so UVCAssistant proceeds to setupMatching() for pure-kernel Virtual UVC 1.1 cameras.
+# 3. CMCapture _FigCapturePlatformSupportsExternalCameras (24C101 dyld_shared_cache_arm64e.13 +0xcb6638): replace
+#    `bl _MGGetBoolAnswer` for "DeviceSupportsUSBTypeC" with `mov w0, #1` so cameracaptured registers CMIOExtension
+#    UVC cameras in FigCaptureSourceManager on SM8550 (which lacks Apple IOAccessoryManager).
+# 4. CMCapture +[FigCaptureSourceBackingsProvider sharedCaptureSourceBackingsProvider] (24C101
+#    dyld_shared_cache_arm64e.13 +0x9e9548): nop `cbnz w0, +0x6f0` after querying built-in "Default" Apple ISP
+#    camera, so the provider still initializes cleanly with an empty built-in list and proceeds to enumerate
+#    non-Default CMIOExtension UVC deviceIDs from BWFigCaptureDeviceVendor.
+# 5. CMCapture -[BWMultiStreamCameraSourceNode _registerStreamOutputHandlers] (24C101
+#    dyld_shared_cache_arm64e.13 +0xa1d2a4): replace `cbz w0, +0x38` with `b +0x38` so built-in-mapped
+#    CMIOExtension UVC streams (captureDeviceType == BuiltInWideAngleCamera) do not force-register an
+#    unsupported "Depth" VideoOutputHandler (which CMIOExtensionFigCaptureStreamSetProperty rejects with -12780).
+# 6. AVFCapture -[AVCaptureFigVideoDevice deviceFormatForSessionPreset:sourceVideoFormat:] (24C101
+#    dyld_shared_cache_arm64e.11 +0x6079204): nop `ccmp x21, x26, #0, eq` (deviceType == External) so
+#    built-in-mapped UVC '420v' streams still use the existing preset fallback when apps request '420f'
+#    (AVCaptureSessionPresetHigh / Photo / 32BGRA, fixing Magnifier.app and default-preset apps).
+"text_fixups" = [
+  "dyld_shared_cache_arm64e.01,3f8a61c,88101037,1f2003d5",
+  "dyld_shared_cache_arm64e.71,7843644,20020034,1f2003d5",
+  "dyld_shared_cache_arm64e.13,cb6638,2651c295,20008052",
+  "dyld_shared_cache_arm64e.13,9e9548,80370035,1f2003d5",
+  "dyld_shared_cache_arm64e.13,a1d2a4,c0010034,0e000014",
+  "dyld_shared_cache_arm64e.11,6079204,a0025afa,1f2003d5",
+]
+
+["os_overrides"."ipados-27.3.1-24C101"."adt"."chosen"."u32"]
+# Panel mounting angle in degrees for MobileGestalt, QuartzCore, BackBoard, and NativeHidInput.
+# GOP/DPU keep scanning physical 3048x2032 (zero CPU transpose, UBWC and multi-layer intact).
+"display-rotation" = 270
+
+["os_overrides"."ipados-27.3.1-24C101"."adt"."product"."bytes"]
+# Stock J820AP Medusa multitasking flags read by libMobileGestalt:
+# ui-pinned-app (Split View), ui-floating-live-app (windowed/floating live apps),
+# ui-overlay-app (Slide Over), and ui-pip (Picture in Picture).
+# Keep product-id out of ADT so FairPlayIdentity remains FairPlayIOKit-only (avoids Photos HDR).
+"ui-pinned-app" = ""
+"ui-floating-live-app" = ""
+"ui-overlay-app" = ""
+"ui-pip" = ""
+
+["os_overrides"."ipados-27.3.1-24C101"."adt"."product"."u32"]
+"medusa-overlay-app-capability" = 1
+"device-perf-memory-class" = 8
+"display-mirroring" = 1
+
+["os_overrides"."ipados-27.3.1-24C101"."adt"."arm-io"."string"]
+# Stock J820AP soc-generation ("H17") read by libMobileGestalt DeviceSupportsEnhancedMultitasking
+# (isChipAtLeast("H14")), so Settings (Preferences) and apps outside vmm-hide see enhanced
+# multitasking / Stage Manager / windowed apps as supported.
+"soc-generation" = "H17"
+
+["os_overrides"."ipados-27.3.1-24C101"."adt"."arm-io"."isp"."u32"]
+# MobileGestalt checks IODeviceTree:/arm-io/isp camera-rear/camera-front for still-camera,
+# rear-facing-camera, and front-facing-camera (unlocking native Camera.app and Photo Booth.app).
+# No Apple ISP kext is prelinked and no compatible property is set, so nothing binds to this node.
+"camera-rear" = 1
+"camera-front" = 1
+
+["os_overrides"."ipados-27.3.1-24C101"."kernel"."prelink"]
+# The iPadOS 27.3.1 (24C101) profile's roots plus the USB device and host stacks.
+"roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC"]
+
+["os_overrides"."ipados-27.0.1-24A446"."payload"."runtime"]
+"build" = "24A446"
+"appsync" = true
+
 ["os_overrides"."ipados-27.0.1-24A446"."kernel"."prelink"]
 # The iPadOS 27 profile's roots plus the USB device and host stacks. Host mode reaches AppleOnboardSerial and AppleSMC only through a metaclass in an
 # OSDynamicCast, and they bring Skywalk, RTBuddy and more: left out, that cast finds nothing.
 "roots" = ["com.apple.AppleFSCompression.AppleFSCompressionTypeZlib", "com.apple.driver.AppleARMPlatform", "com.apple.driver.AppleARMWatchdogTimer", "com.apple.driver.AppleAudioClockLibs", "com.apple.driver.AppleEffaceableStorage", "com.apple.driver.AppleIISController", "com.apple.driver.AppleM2ScalerCSCDriver", "com.apple.driver.AppleMobileFileIntegrity", "com.apple.driver.ApplePMGR", "com.apple.driver.IODARTFamily", "com.apple.filesystems.apfs", "com.apple.iokit.CoreAnalyticsFamily", "com.apple.iokit.IOAVFamily", "com.apple.iokit.IOAudio2Family", "com.apple.iokit.IOCECFamily", "com.apple.iokit.IOCryptoAcceleratorFamily", "com.apple.iokit.IOGPUFamily", "com.apple.iokit.IOHDCPFamily", "com.apple.iokit.IOMobileGraphicsFamily", "com.apple.iokit.IOReportFamily", "com.apple.iokit.IOSlowAdaptiveClockingFamily", "com.apple.iokit.IOStorageFamily", "com.apple.iokit.IOSurface", "com.apple.kec.Libm", "com.apple.kec.corecrypto", "com.apple.kext.AppleMatch", "com.apple.kext.CoreTrust", "com.apple.security.AppleImage4", "com.apple.security.sandbox", "com.apple.iokit.IOHIDFamily", "com.apple.iokit.IOHIDEventDriver", "com.apple.iokit.IOUSBDeviceFamily", "com.apple.driver.AppleUSBXDCI", "com.apple.driver.AppleUSBDeviceMux", "com.apple.iokit.IOUSBHostFamily", "com.apple.driver.usb.AppleUSBXHCI", "com.apple.driver.usb.AppleUSBHub", "com.apple.driver.usb.AppleUSBHostCompositeDevice", "com.apple.driver.usb.IOUSBHostHIDDevice", "com.apple.iokit.IOUSBMassStorageDriver", "com.apple.iokit.IOSCSIArchitectureModelFamily", "com.apple.iokit.IOSCSIBlockCommandsDevice", "!com.apple.driver.AppleOnboardSerial", "!com.apple.driver.AppleSMC"]
-
-["os_overrides"."ipados-27.0.1-24A446"."payload"]
-# Signed-text fixups applied after code-signing validation (patches/xnu-12377/native-text-fixup.patch):
-# 1-2. ProgressUI PUIProgressWindow (24A446 dyld_shared_cache_arm64e.63): libMobileGestalt sorts
-#      IOMobileFramebufferGetDisplaySize() to portrait (min, max) = (2032, 3048) while sheng scans out
-#      native landscape (3048, 2032) with display-rotation=0. ProgressUI draws the 600x600 apple-logo
-#      into a 2032x3048 canvas and stretches it into a 3048x2032 frame ((3048/2032)^2 = 2.25x wide).
-#      Jump straight to ProgressUI's existing mainDisplay.bounds fallback for both width
-#      (+0x277a9f4 -> +0x277ab10) and height (+0x277ab18 -> +0x277ab54) so it renders 1:1.
-"text_fixups" = [
-  "dyld_shared_cache_arm64e.63,277a9f4,a0171bd0,47000014",
-  "dyld_shared_cache_arm64e.63,277ab18,a0171bd0,0f000014",
-]
-
-["os_overrides"."ipados-27.0.1-24A446"."payload"."adt"]
-# 12 GiB sheng-only memory layout (Option C):
-# - Span high bank 1 (0x881004000..0xAFFE04000, 0x27ee00000) across the 99 MiB SEA hole (0x8B9D00000..0x8C0000000);
-#   window-auto=0 prevents extending past 0xB00000000.
-# - Adopt free low-DRAM pages (0x80000000..0x100000000) while keeping ADSP + Dual-DSI DMA (0xd0000000:0x11000) reserved.
-"owned_memory_size" = "0x27ee00000"
-"owned_memory_excluded_ranges" = 64
-"loader_inputs" = true
-"owned_memory_outside_ranges" = 64
-"owned_memory_outside_reserved" = ["0xd0000000:0x11000"]
 
 ["os_overrides"."macos-27.3-26C5035r"."kernel"]
 "defconfig" = "sheng_macos_defconfig"
@@ -337,11 +399,11 @@ ramdisk_max_bytes = 199229440
 # command line stays under the 1000-byte limit; name=0 here overrides any built-in switch.
 # vm_compression_limit=163840 caps the in-core compressor pool at 2.5 GiB on 16 KiB CPU pages (163840 * 16 KiB).
 # aks-sls=3 enables AppleKeyStoreState soft screen-lock and selector 43 handling on both iPadOS 27 and macOS 27.3.
-# aks-data-identity=2 generates and persists a unique AKS identity in /private/var/.unixnu-aks-identity-v1 on first boot.
+# aks-data-identity=1 loads /private/var/.unixnu-aks-identity-v1 read-only when present (preserving existing unique-chip-id keychains on upgrades without silent AKS identity rotation); fresh installs override with aks-data-identity=2.
 # aks-keybag=1 enables the dual-slot pure-integer software keybag (/private/var/.unixnu-aks-keybag-v1) on macOS 27.3.
 # dpu-vblank=1 enables hardware DPU INTF_1 VBlank IRQ (GIC SPI 83) for direct scanout pacing on macOS 27.3.
 # dp=3 enables USB-C DisplayPort Alt-Mode external display (DPU 9.0 CTL_1/DMA4-5/INTF_0 with UBWC 4.0 and INTF_0 VSync IRQ).
-"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=2", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "dpu-vblank=1", "dp=3", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "als=2", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
+"kernel_args" = ["debug=0x14e", "kt_fixed_zones=120", "-no_slto_panic", "use_contiguous_hint=0", "native-source-storage=1", "native-ufs-root=1", "offline-mobile-graphics-load=1", "offline-mobile-graphics-client=1", "offline-legacy-register=1", "offline-legacy-gop=1", "offline-legacy-unit-scale=2", "offline-legacy-pm=1", "offline-legacy-validate=1", "offline-legacy-transfer=1", "offline-legacy-phase=4", "offline-key-events=1", "aks=1", "aks-sls=3", "aks-data-identity=1", "aks-keybag=1", "offline-hid-input=1", "offline-hid-home=1", "touch=4", "touch-hid=1", "touch-split=1", "buttons=1", "keyboard=1", "log=1", "smp=1", "armcpu-spi-ipi=1", "armcpu-self-ipi=1", "data-persist=2", "backlight=1", "cpufreq=4", "dpu-scanout=2", "dpu-ubwc=2", "dpu-vblank=1", "dp=3", "no-lc=1", "vsync=120", "vsync-fixed=1", "usb=1", "adsp=2", "audio=4", "wifi=5", "apfs-boot-shim=1", "ethernet=1", "bluetooth=1", "awdl=1", "als=2", "fb-half=2", "gpu-power=9", "gpu-metal=1", "fb-gpu=1", "fb-bgra=1", "gpu-dcvs=1", "gpu-addon=1", "timebase-hz=24000000", "ca-triple-buffer=1", "uefi-watchdog=1", "vm_compression_limit=163840", "ci-mps=0", "fingerprint=1"]
 
 # Signed-text fixups applied when each page passes code-signing validation:
 # 1. QuartzCore IOMFBDisplay::framebuffer_pixel_format (26C5035r dyld_shared_cache_arm64e.03 +0x5de1134): keep 8-bit BGRA
@@ -363,7 +425,12 @@ ramdisk_max_bytes = 199229440
 "title" = "Initialize macOS Data and boot"
 "confirm" = "Erase macOS Data and initialize it from this installation seed?"
 "confirm_titles" = ["Initialize Data and boot"]
-"confirm_args" = ["data-reset=1"]
+"confirm_args" = ["data-reset=1 aks-data-identity=2"]
+
+["os_overrides"."macos-27.3-26C5035r"."adt"."product"."string"]
+"model" = "J120AP"
+"product-soc-name" = "Snapdragon 8 Gen 2"
+"artwork-display-gamut" = "sRGB"
 
 ["os_overrides"."macos-27.3-26C5035r"."payload"."adt"]
 # T6050, the chip of Mac17,11.

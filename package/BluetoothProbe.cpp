@@ -3,9 +3,7 @@
 #include <IOKit/IOService.h>
 #include <IOKit/IOMessage.h>
 #include <IOKit/IOPlatformExpert.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
 #include <IOKit/IODeviceTreeSupport.h>
@@ -477,10 +475,8 @@ void sleepResumeOnWorker() {
         irqMask(nullptr, false);
     }
 }
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IONotifier *gBtSleepNotifier;
 IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t);
-#endif
 void worker(void *,wait_result_t) {
     thread_set_thread_name(current_thread(),"bluetooth");
     struct qbt_platform ops={nullptr,allocate,release,nowNs,writeUart,drained,setRate,flow,clockVote,pump,waitUntil,nativeRx,firmware,firmwarePut,log,nullptr};
@@ -507,11 +503,9 @@ void worker(void *,wait_result_t) {
     e=powerOn();if(e)(void)powerOff();powerResult(true,e);
     uint64_t health=nowNs(nullptr)+1000000000ULL,closeAt=0;
     for(;;) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!gBtSleepNotifier && IOService::getPMRootDomain()) {
             gBtSleepNotifier = registerSleepWakeInterest(btSleepWake, nullptr, nullptr);
         }
-#endif
         if (__atomic_load_n(&bt.sleep_requested, __ATOMIC_ACQUIRE)) {
             sleepQuiesceOnWorker();
             waitUntil(nullptr, UINT64_MAX);
@@ -569,7 +563,6 @@ void worker(void *,wait_result_t) {
     }
 }
 extern "C" void sheng_bt_sleep_quiesce(void);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_size_t) {
     switch (message) {
     case kIOMessageSystemWillSleep:
@@ -585,7 +578,6 @@ IOReturn btSleepWake(void *, void *, natural_t message, IOService *, void *, vm_
     }
     return kIOReturnSuccess;
 }
-#endif
 }
 extern "C" void sheng_bt_sleep_quiesce(void) {
     if (!__atomic_load_n(&bt.started, __ATOMIC_ACQUIRE)) return;

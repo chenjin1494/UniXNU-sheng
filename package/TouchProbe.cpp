@@ -19,9 +19,7 @@
 #include <IOKit/IOLocks.h>
 #include <pexpert/pexpert.h>
 #include "AppsSmmuLock.h"
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 extern "C" {
 #include "GeniSpi.h"
 #include "NvtProtocol.h"
@@ -30,9 +28,9 @@ extern "C" {
 #include "TouchLid.h"
 #include "TouchWake.h"
 #include "TouchDoze.h"
-#include "TouchRetry.h"
 #include "TouchTrace.h"
 #include "TouchDiagExport.h"
+#include "KvmCore.h"
 #include "SmmuBypass.h"
 extern const uint8_t native_touch_firmware[] __attribute__((weak_import));
 extern const uint32_t native_touch_firmware_size __attribute__((weak_import));
@@ -369,11 +367,9 @@ extern "C" void native_touch_set_sink(void (*sink)(void *), void *context) {gTou
 volatile bool gScriptedDown;
 // True when touch input should rest: keyboard cover closed (macOS) or display panel powered off/blanked (GopFramebuffer).
 static inline bool touchResting() {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     if (&native_keyboard_lid_closed &&
         touch_lid_closed_word(__atomic_load_n(&native_keyboard_lid_closed, __ATOMIC_ACQUIRE)))
         return true;
-#endif
     if (&native_legacy_panel_off &&
         touch_panel_off_word(__atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE)))
         return true;
@@ -381,10 +377,27 @@ static inline bool touchResting() {
 }
 // While the lid is closed or the panel is powered off, all contacts lift once and later frames are dropped.
 touch_lid_gate gTouchLidGate = TOUCH_LID_GATE_INIT;
+static IOLock *gPublishLock;
+static IOLock *ensureLock(IOLock **slot) {
+    IOLock *cur = __atomic_load_n(slot, __ATOMIC_ACQUIRE);
+    if (cur) return cur;
+    IOLock *made = IOLockAlloc();
+    if (!made) return nullptr;
+    IOLock *expected = nullptr;
+    if (!__atomic_compare_exchange_n(slot, &expected, made, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+        IOLockFree(made);
+        return expected;
+    }
+    return made;
+}
 void publish(unsigned count, const nvt_contact *c) {
+    IOLock *lk = ensureLock(&gPublishLock);
+    if (lk) IOLockLock(lk);
     const bool resting = touchResting();
     switch (touch_lid_gate_step(&gTouchLidGate, resting)) {
-    case TouchLidDrop: return;
+    case TouchLidDrop:
+        if (lk) IOLockUnlock(lk);
+        return;
     case TouchLidRelease: count = 0; break;
     case TouchLidPass: break;
     }
@@ -404,7 +417,25 @@ void publish(unsigned count, const nvt_contact *c) {
     }
     __asm__ volatile("dmb ish" ::: "memory");
     native_touch_seq = native_touch_seq + 1;
-    if (void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE)) sink(gTouchSinkContext);
+    void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE);
+    void *ctx = gTouchSinkContext;
+    if (lk) IOLockUnlock(lk);
+    if (sink) sink(ctx);
+}
+
+static uint64_t gLastUserActivityMs;
+static void touchTickleUserActivity() {
+    if (touchResting()) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    const uint64_t nowMs = ns / 1000000ull;
+    const uint64_t lastMs = __atomic_load_n(&gLastUserActivityMs, __ATOMIC_RELAXED);
+    if (lastMs && nowMs >= lastMs && nowMs - lastMs < 3000ull) return;
+    if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
+        __atomic_store_n(&gLastUserActivityMs, nowMs ? nowMs : 1ull, __ATOMIC_RELAXED);
+        root->requestUserActive(root, "sheng touch");
+    }
 }
 
 bool snapshot(Session &s) {
@@ -785,63 +816,48 @@ static void touchThread(void *, wait_result_t) {
     unsigned stage = native_touch_stage_req, hz = TB_SPI_DEFAULT_HZ;
     PE_parse_boot_argn("touch-hz", &hz, sizeof hz);
     if (hz < 100000 || hz > TB_SPI_MAX_HZ) hz = TB_SPI_DEFAULT_HZ;
-    bool initDone = false, enableDone = false, busDone = false, fwParsed = false;
-    struct nvt_fw fw = {};
-    struct nvt_fw_info info = {};
-    struct touch_retry initRetry;
-    touch_retry_init(&initRetry, 3, 500);
-    for (;;) {
     do {
-        if (!initDone) {
-            if (!snapshot(*s)) break;
-            native_touch_stage_done = 1;
+        if (!snapshot(*s)) break;
+        native_touch_stage_done = 1;
+        rows(*s);
+        if (stage < 2) break;
+        if (!enable(*s)) break;
+        native_touch_stage_done = 2;
+        rows(*s);
+        if (stage < 3) break;
+        if (!openBus(*s, hz) || !configureClock(*s, hz)) break;
+        if (!armSpiEngineIrq(*s)) {fail(5, -6); break;}
+        s->tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
+        s->rx = static_cast<uint8_t *>(IOMalloc(NVT_READ_MAX + 2));
+        s->frame = static_cast<uint8_t *>(IOMalloc(NVT_THP_FRAME_LEN));
+        s->matrix = static_cast<int16_t *>(IOMalloc(NVT_NODES * sizeof(int16_t)));
+        if (!s->tx || !s->rx || !s->frame || !s->matrix) {fail(6, -12); break;}
+        s->bus = (struct nvt_bus){s, busXfer, busDelay};
+        s->chip = {};
+        s->chip.bus = &s->bus;
+        s->chip.scratch = s->tx;
+        s->chip.rxbuf = s->rx;
+        mark(*s, 7);
+        // SPI mode: touch-mode=0..3 forces one; otherwise sweep until the chip id matches (the board DT gives no
+        // spi-cpha/spi-cpol, i.e. mode 0, so this is a hardware cross-check rather than a guess).
+        // Engine loopback: MOSI is fed back to MISO inside the controller, so this isolates the DMA, packing and clock path
+        // from the touch chip.
+        {
+            static const uint8_t pattern[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
+            {volatile uint8_t *pre = s->spi.dma.rx_virt; for (unsigned k = 0; k < 64; ++k) pre[k] = 0x5a;}
+            geni_spi_setup(&s->spi, GENI_SPI_LOOP, 0);
+            s->loopRc = geni_spi_transfer(&s->spi, pattern, s->rx, sizeof pattern, 0);
+            for (unsigned k = 0; k < 16; ++k) s->loopRx[k] = s->rx[k];
+            s->loopTxIn = s->spi.last_tx_in;
+            s->loopRxIn = s->spi.last_rx_in;
+            IODelay(2000);   // is the data merely late?
+            {volatile uint8_t *late = s->spi.dma.rx_virt; for (unsigned k = 0; k < 8; ++k) s->loopRxLate[k] = late[k];}
+            static const uint32_t regs[16] = {SE_DMA_TX_PTR_L, SE_DMA_TX_PTR_H, SE_DMA_TX_ATTR, SE_DMA_TX_LEN, SE_DMA_RX_PTR_L,
+                SE_DMA_RX_PTR_H, SE_DMA_RX_ATTR, SE_DMA_RX_LEN, SE_GENI_DMA_MODE_EN, SE_SPI_LOOPBACK, SE_GSI_EVENT_EN, SE_IRQ_EN,
+                SE_DMA_TX_IRQ_STAT, SE_DMA_RX_IRQ_STAT, SE_GENI_STATUS, SE_GENI_M_IRQ_STATUS};
+            for (unsigned k = 0; k < 16; ++k) s->reg[k] = ioRd(s->spi.se.ctx, regs[k]);
+            geni_spi_setup(&s->spi, 0, 0);
             rows(*s);
-            if (stage < 2) break;
-            initDone = true;
-        }
-        if (!enableDone) {
-            if (!enable(*s)) break;
-            native_touch_stage_done = 2;
-            rows(*s);
-            if (stage < 3) break;
-            enableDone = true;
-        }
-        if (!busDone) {
-            if (!openBus(*s, hz) || !configureClock(*s, hz)) break;
-            if (!armSpiEngineIrq(*s)) {fail(5, -6); break;}
-            s->tx = static_cast<uint8_t *>(IOMalloc(NVT_TRANSFER_LEN + 8));
-            s->rx = static_cast<uint8_t *>(IOMalloc(NVT_READ_MAX + 2));
-            s->frame = static_cast<uint8_t *>(IOMalloc(NVT_THP_FRAME_LEN));
-            s->matrix = static_cast<int16_t *>(IOMalloc(NVT_NODES * sizeof(int16_t)));
-            if (!s->tx || !s->rx || !s->frame || !s->matrix) {fail(6, -12); break;}
-            s->bus = (struct nvt_bus){s, busXfer, busDelay};
-            s->chip = {};
-            s->chip.bus = &s->bus;
-            s->chip.scratch = s->tx;
-            s->chip.rxbuf = s->rx;
-            mark(*s, 7);
-            // SPI mode: touch-mode=0..3 forces one; otherwise sweep until the chip id matches (the board DT gives no
-            // spi-cpha/spi-cpol, i.e. mode 0, so this is a hardware cross-check rather than a guess).
-            // Engine loopback: MOSI is fed back to MISO inside the controller, so this isolates the DMA, packing and clock path
-            // from the touch chip.
-            {
-                static const uint8_t pattern[16] = {0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff, 0x00};
-                {volatile uint8_t *pre = s->spi.dma.rx_virt; for (unsigned k = 0; k < 64; ++k) pre[k] = 0x5a;}
-                geni_spi_setup(&s->spi, GENI_SPI_LOOP, 0);
-                s->loopRc = geni_spi_transfer(&s->spi, pattern, s->rx, sizeof pattern, 0);
-                for (unsigned k = 0; k < 16; ++k) s->loopRx[k] = s->rx[k];
-                s->loopTxIn = s->spi.last_tx_in;
-                s->loopRxIn = s->spi.last_rx_in;
-                IODelay(2000);   // is the data merely late?
-                {volatile uint8_t *late = s->spi.dma.rx_virt; for (unsigned k = 0; k < 8; ++k) s->loopRxLate[k] = late[k];}
-                static const uint32_t regs[16] = {SE_DMA_TX_PTR_L, SE_DMA_TX_PTR_H, SE_DMA_TX_ATTR, SE_DMA_TX_LEN, SE_DMA_RX_PTR_L,
-                    SE_DMA_RX_PTR_H, SE_DMA_RX_ATTR, SE_DMA_RX_LEN, SE_GENI_DMA_MODE_EN, SE_SPI_LOOPBACK, SE_GSI_EVENT_EN, SE_IRQ_EN,
-                    SE_DMA_TX_IRQ_STAT, SE_DMA_RX_IRQ_STAT, SE_GENI_STATUS, SE_GENI_M_IRQ_STATUS};
-                for (unsigned k = 0; k < 16; ++k) s->reg[k] = ioRd(s->spi.se.ctx, regs[k]);
-                geni_spi_setup(&s->spi, 0, 0);
-                rows(*s);
-            }
-            busDone = true;
         }
         unsigned forced = 4;
         PE_parse_boot_argn("touch-mode", &forced, sizeof forced);
@@ -867,29 +883,25 @@ static void touchThread(void *, wait_result_t) {
         native_touch_stage_done = 3;
         rows(*s);
         if (stage < 4) break;
-        if (!fwParsed) {
-            if (!&native_touch_firmware || !&native_touch_firmware_size || !native_touch_firmware_size) {fail(8, -2); break;}
-            mark(*s, 8);
-            r = nvt_fw_parse(&fw, native_touch_firmware, native_touch_firmware_size);
-            if (r) {fail(8, r); break;}
-            s->fwParts = fw.count; s->fwCasc = static_cast<unsigned>(fw.cascade_2nd_header);
-            s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(native_touch_firmware_size);
-            fwParsed = true;
-        }
+        if (!&native_touch_firmware || !&native_touch_firmware_size || !native_touch_firmware_size) {fail(8, -2); break;}
+        mark(*s, 8);
+        struct nvt_fw fw;
+        r = nvt_fw_parse(&fw, native_touch_firmware, native_touch_firmware_size);
+        if (r) {fail(8, r); break;}
+        s->fwParts = fw.count; s->fwCasc = static_cast<unsigned>(fw.cascade_2nd_header);
+        s->fwIlm = fw.part[0].size; s->fwDlm = fw.part[1].size; s->fwSize = static_cast<unsigned>(native_touch_firmware_size);
         mark(*s, 9);
         s->chip.reset_retries = 60;   // vendor: 10 polls of 10 ms; longer here to tell "slow" from "never"
         r = nvt_download_firmware(&s->chip, &fw);
         if (r) {fail(9, r); rows(*s); break;}
         mark(*s, 10);
-        info = {};
+        struct nvt_fw_info info;
         r = nvt_start_scanning(&s->chip, &info);
         s->vals[18] = info.fw_ver;
         s->vals[19] = info.pid;
         s->vals[20] = info.x_num;
         s->vals[21] = info.y_num;
         if (r && r != NVT_ERR_FW) {fail(10, r); rows(*s); break;}
-        native_touch_error = 0;
-        touch_retry_reset(&initRetry);
         s->core = static_cast<struct nvt_touch_core *>(IOMalloc(sizeof *s->core));
         if (!s->core) {fail(11, -12); break;}
         nvt_touch_reset(s->core);
@@ -903,32 +915,29 @@ static void touchThread(void *, wait_result_t) {
         uint64_t dozeAfter = 0;
         const uint64_t dozeStart = mach_absolute_time();
         struct touch_doze_state doze = {dozeStart, dozeStart, false};
-        nanoseconds_to_absolutetime(3000000000ull, &dozeAfter);
+        unsigned dozeMs = 3000;
+        PE_parse_boot_argn("touch-doze-ms", &dozeMs, sizeof dozeMs);
+        if (dozeMs > 0 && dozeMs < 500) dozeMs = 500;
+        if (dozeMs > 60000) dozeMs = 60000;
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(dozeMs ? dozeMs : 3000u) * 1000000ull, &dozeAfter);
         uint64_t lastDozeAsk = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-        const auto touchTickleUserActivity = [&] {
-            static uint64_t lastActivityMs = 0;
-            if (touchResting()) return;
-            if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0) return;
-            uint64_t ns = 0;
-            absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
-            const uint64_t nowMs = ns / 1000000ull;
-            if (lastActivityMs && nowMs >= lastActivityMs && nowMs - lastActivityMs < 3000ull) return;
-            if (IOPMrootDomain *root = IOService::getPMRootDomain()) {
-                lastActivityMs = nowMs ? nowMs : 1ull;
-                root->requestUserActive(root, "sheng touch");
-            }
-        };
-        constexpr bool highResponse = true;
+        unsigned highRespArg = 1;
 #else
-        constexpr bool highResponse = false;
+        unsigned highRespArg = 0;
 #endif
+        PE_parse_boot_argn("touch-high-response", &highRespArg, sizeof highRespArg);
+        const bool highResponse = (highRespArg != 0) || (dozeMs == 0);
         if (!armTouchIrq(*s)) {fail(11, -6); break;}
         int appliedCharger = -1;
         int appliedResponse = -1;
         bool fingerModeConfirmed = false;
         unsigned busErrors = 0, badHeaders = 0, auxFrameRun = 0;
         uint64_t lastAuxResetTicks = 0;
+        const auto coreNeedsActiveScan = [&]() -> bool {
+            return !s->core->have_reference || s->core->abnormal_frames > 0 ||
+                s->core->stuck_neg_frames > 0 || s->core->palm_retain > 0;
+        };
         const auto syncModes = [&]() {
             const bool resting = touchResting();
             if (!fingerModeConfirmed) {
@@ -940,7 +949,8 @@ static void touchThread(void *, wait_result_t) {
             const int online = __atomic_load_n(&gTouchCharger, __ATOMIC_ACQUIRE);
             if (!resting && online >= 0 && online != appliedCharger &&
                 !nvt_set_charger_mode(&s->chip, online)) appliedCharger = online;
-            const int active = highResponse && !resting;
+            const bool recentActive = !doze.asked && (mach_absolute_time() - doze.last_contact < dozeAfter);
+            const int active = (!resting && (highResponse || coreNeedsActiveScan() || hadContacts || gScriptedDown || recentActive)) ? 1 : 0;
             if (active == appliedResponse) return 0;
             int rc = nvt_set_custom_cmd(&s->chip, 0x01, active ? 1 : 2);
             if (!rc) rc = nvt_set_custom_cmd(&s->chip, 0x0f, active ? 1 : 0);
@@ -969,36 +979,21 @@ static void touchThread(void *, wait_result_t) {
             IOLog("sheng touch: scan recovery reload=%u rc=%d\n", unsigned(reload), rc);
             return rc;
         };
-        struct touch_retry wakeRetry;
-        touch_retry_init(&wakeRetry, 3, 200);
-        uint64_t wakeRetryDeadline = 0;
         native_touch_stage_done = 4;
         rows(*s);
         if (int rc = syncModes()) IOLog("sheng touch: scan setup rc=%d\n", rc);
         for (;;) {
             // Pure IRQ wait: consume a pending event once; an IRQ arriving during SPI transfer
-            // sets the bit for the next iteration. Zero polling except bounded wake-recovery retry.
-            bool doWakeRetry = false;
+            // sets the bit for the next iteration. Zero polling.
             if (!__atomic_load_n(&gTouchWork, __ATOMIC_ACQUIRE)) {
-                if (wakeRetry.pending && mach_absolute_time() >= wakeRetryDeadline) {
-                    doWakeRetry = true;
-                } else {
-                    if (wakeRetry.pending) assert_wait_deadline((event_t)&gTouchWork, THREAD_UNINT, wakeRetryDeadline);
-                    else assert_wait((event_t)&gTouchWork, THREAD_UNINT);
-                    if (__atomic_load_n(&gTouchWork, __ATOMIC_ACQUIRE))
-                        clear_wait(current_thread(), THREAD_AWAKENED);
-                    else if (thread_block(THREAD_CONTINUE_NULL) == THREAD_TIMED_OUT && wakeRetry.pending)
-                        doWakeRetry = true;
-                }
+                assert_wait((event_t)&gTouchWork, THREAD_UNINT);
+                if (__atomic_load_n(&gTouchWork, __ATOMIC_ACQUIRE))
+                    clear_wait(current_thread(), THREAD_AWAKENED);
+                else thread_block(THREAD_CONTINUE_NULL);
             }
             const uint32_t work = __atomic_exchange_n(&gTouchWork, 0u, __ATOMIC_ACQ_REL);
-            if (!doWakeRetry && wakeRetry.pending && mach_absolute_time() >= wakeRetryDeadline)
-                doWakeRetry = true;
-            if ((work & TouchDisplayWake) || doWakeRetry) {
-                if (work & TouchDisplayWake) {
-                    native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
-                    touch_retry_reset(&wakeRetry);
-                }
+            if (work & TouchDisplayWake) {
+                native_touch_wake_diag[0] = native_touch_wake_diag[0] + 1;
                 IOSleep(30);
                 struct nvt_fw_info winfo = {};
                 const bool firmware = !nvt_get_fw_info(&s->chip, &winfo) && winfo.fw_ver;
@@ -1012,26 +1007,15 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_wake_diag[5] = winfo.fw_ver;
                 if (!touch_wake_scan_live(firmware, peeks, TOUCH_WAKE_PEEKS)) {
                     native_touch_wake_diag[2] = native_touch_wake_diag[2] + 1;
-                    const int rrc = restoreScan(true);
-                    native_touch_wake_diag[4] = static_cast<uint32_t>(rrc);
+                    native_touch_wake_diag[4] = static_cast<uint32_t>(restoreScan(true));
                     // A reload can leave a stale TLMM latch behind.
                     if (gTouchPin) {
                         gTouchPin[0xc / 4] = 0;
                         __asm__ volatile("dsb sy" ::: "memory");
                     }
-                    if (rrc) {
-                        const uint32_t delayMs = touch_retry_schedule(&wakeRetry);
-                        if (delayMs) {
-                            uint64_t delta = 0;
-                            nanoseconds_to_absolutetime((uint64_t)delayMs * 1000000ull, &delta);
-                            wakeRetryDeadline = mach_absolute_time() + delta;
-                        }
-                        continue;
-                    }
-                    touch_retry_reset(&wakeRetry);
                 } else {
-                    touch_retry_reset(&wakeRetry);
                     native_touch_wake_diag[1] = native_touch_wake_diag[1] + 1;
+                    touch_doze_contact(&doze, mach_absolute_time());
                 }
                 // The interrupt is edge-triggered: a line that is already high gives no further edge, so read that frame now.
                 if ((rd32(s->tlmmIrq.va, 4) & 1) != 0) queueTouchWork(TouchFrameReady);
@@ -1166,7 +1150,7 @@ static void touchThread(void *, wait_result_t) {
                 native_touch_loop_step = 7;
                 native_touch_frames = native_touch_frames + 1;
                 if (__atomic_load_n(&native_touch_snapshot_request, __ATOMIC_ACQUIRE)) takeDiagSnapshot(*s->core, matrix, type, n);
-                if (n > 0 || gScriptedDown) touch_doze_contact(&doze, mach_absolute_time());
+                if (n > 0 || gScriptedDown || coreNeedsActiveScan()) touch_doze_contact(&doze, mach_absolute_time());
                 if (n > 0 || (n == 0 && !gScriptedDown)) {
                     native_touch_contacts = static_cast<uint32_t>(n);
                     if (n > 0) {native_touch_last_x = out[0].x; native_touch_last_y = out[0].y;}
@@ -1175,9 +1159,7 @@ static void touchThread(void *, wait_result_t) {
                         const auto begins = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[1] : 0;
                         const auto edges = pathTrace.lock && &native_touch_edge_stats ? native_touch_edge_stats[2] : 0;
                         publish(static_cast<unsigned>(n), out);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
                         if (n > 0 && !gScriptedDown) touchTickleUserActivity();
-#endif
                         if (pathTrace.lock) {
                             touch_trace_row frame = {};
                             frame.irq_us = touchUs(irq);
@@ -1209,13 +1191,18 @@ static void touchThread(void *, wait_result_t) {
             }
             if (!highResponse || lidFeed.lifted) {
                 const uint64_t now = mach_absolute_time();
-                const auto action = touch_doze_wake(&doze, now, dozeAfter, gScriptedDown);
+                const bool holdActive = gScriptedDown || (!lidFeed.lifted && (hadContacts || coreNeedsActiveScan()));
+                const auto action = touch_doze_wake(&doze, now, dozeAfter, holdActive);
                 if (action == TouchDozeWake) {
                     native_touch_doze[2] = native_touch_doze[2] + 1;
                 } else if (action == TouchDozeAttempt) {
                     lastDozeAsk = now;
                     native_touch_doze[0] = native_touch_doze[0] + 1; native_touch_doze[2] = 0;
-                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
+                    int dozeRc = 0;
+                    if (appliedResponse != 0) dozeRc = nvt_set_custom_cmd(&s->chip, 0x0f, 0);
+                    if (!dozeRc) dozeRc = nvt_set_custom_cmd(&s->chip, 0x01, 0x02);
+                    const bool success = (dozeRc == 0);
+                    if (success) appliedResponse = 0;
                     touch_doze_result(&doze, now, success);
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
@@ -1223,21 +1210,17 @@ static void touchThread(void *, wait_result_t) {
                 if (lidFeed.lifted && now - lastDozeAsk >= dozeAfter) {
                     lastDozeAsk = now;
                     native_touch_doze[0] = native_touch_doze[0] + 1;
-                    const bool success = nvt_set_custom_cmd(&s->chip, 0x01, 0x02) == 0;
+                    int dozeRc = 0;
+                    if (appliedResponse != 0) dozeRc = nvt_set_custom_cmd(&s->chip, 0x0f, 0);
+                    if (!dozeRc) dozeRc = nvt_set_custom_cmd(&s->chip, 0x01, 0x02);
+                    const bool success = (dozeRc == 0);
+                    if (success) appliedResponse = 0;
                     touch_doze_result(&doze, now, success);
                     if (!success) native_touch_doze[1] = native_touch_doze[1] + 1;
                 }
             }
         }
     } while (0);
-    if (stage < 4 || !touch_init_step_retryable(native_touch_step, native_touch_error)) break;
-    const uint32_t delayMs = touch_retry_schedule(&initRetry);
-    if (!delayMs) break;
-    IOLog("sheng touch: init retry %u after step %u err %d (%u ms)\n",
-          initRetry.attempts, native_touch_step, native_touch_error, delayMs);
-    native_touch_error = 0;
-    IOSleep(delayMs);
-    }
     rows(*s);
 }
 
@@ -1253,14 +1236,12 @@ static void stroke(int id, int x0, int uiY0, int x1, int uiY1, unsigned frames) 
     nvt_contact c = {};
     c.tracking_id = id; c.peak = 100; c.area = 10; c.weight = 100;
     gScriptedDown = true;
-    /* Subdivide 8 ms logical frames into 4 ms (~240 Hz) sub-steps to avoid beat-aliasing at 144 Hz. */
-    const unsigned sub = frames > 0 ? frames * 2u : 1u;
-    for (unsigned f = 0; f <= sub; ++f) {
-        c.x = x0 + (x1 - x0) * (int)f / (int)sub;
-        c.y = 20319 - (uiY0 + (uiY1 - uiY0) * (int)f / (int)sub);
+    for (unsigned f = 0; f <= frames; ++f) {
+        c.x = x0 + (x1 - x0) * (int)f / (int)frames;
+        c.y = 20319 - (uiY0 + (uiY1 - uiY0) * (int)f / (int)frames);
         publish(1, &c);
         native_swipe_stats[3] = native_swipe_stats[3] + 1;
-        IOSleep(4);
+        IOSleep(8);
     }
     gScriptedDown = false;
     publish(0, &c);
@@ -1328,6 +1309,104 @@ static void swipeThread(void *parameter, wait_result_t) {
     IOSleep(4000);
     pressHome();
     stroke(1, 8000, 10160, 22000, 10160, 38);    // back to page 1, which the run's closing screenshot then shows
+}
+
+// Remote KVM touch injection (kern.unixnu_input_touch, root-only).
+// Uses tracking ids 1..8, UI coordinates (0..30480 x 0..20320), holds gScriptedDown while any
+// injected contact is down so idle panel frames do not lift it, and auto-releases after 3 s idle.
+static IOLock *gInjectLock;
+static struct kvm_touch_state gInjectState;
+static volatile uint32_t gInjectWatchdogRunning;
+
+static uint64_t kvmNowNs() {
+    uint64_t ns = 0;
+    absolutetime_to_nanoseconds(mach_absolute_time(), &ns);
+    return ns;
+}
+
+static unsigned fillInjectContacts(const struct kvm_touch_state *st, nvt_contact *out) {
+    unsigned n = 0;
+    for (unsigned i = 0; i < KVM_TOUCH_SLOTS && n < NVT_SLOTS; ++i) {
+        if (!st->slots[i].active) continue;
+        nvt_contact c = {};
+        c.tracking_id = st->slots[i].id;
+        c.x = (int)st->slots[i].x;
+        c.y = (int)st->slots[i].raw_y;
+        c.peak = 100;
+        c.area = 10;
+        c.weight = 100;
+        out[n++] = c;
+    }
+    return n;
+}
+
+static void injectWatchdogThread(void *, wait_result_t) {
+    thread_set_thread_name(current_thread(), "kvm-touch-wd");
+    for (;;) {
+        IOSleep(250);
+        IOLock *lk = ensureLock(&gInjectLock);
+        if (!lk) break;
+        nvt_contact out[NVT_SLOTS] = {};
+        bool stop = false;
+        bool expired = false;
+        IOLockLock(lk);
+        if (kvm_touch_expire(&gInjectState, kvmNowNs())) {
+            expired = true;
+            gScriptedDown = false;
+            stop = true;
+        } else if (!gInjectState.active_count) {
+            stop = true;
+        }
+        if (stop) __atomic_store_n(&gInjectWatchdogRunning, 0u, __ATOMIC_RELEASE);
+        IOLockUnlock(lk);
+        if (expired) publish(0, out);
+        if (stop) break;
+    }
+}
+
+extern "C" int sheng_touch_inject(uint32_t action, uint32_t id, uint32_t uiX, uint32_t uiY) {
+    struct kvm_touch_event ev = {action, id, uiX, uiY};
+    if (kvm_touch_validate(&ev) != 0) return -22;  // EINVAL
+    IOLock *lk = ensureLock(&gInjectLock);
+    if (!lk) return -12;  // ENOMEM
+    nvt_contact out[NVT_SLOTS] = {};
+    unsigned count = 0;
+    bool startWd = false;
+    IOLockLock(lk);
+    if (kvm_touch_apply(&gInjectState, &ev, kvmNowNs()) != 0) {
+        IOLockUnlock(lk);
+        return -22;
+    }
+    count = fillInjectContacts(&gInjectState, out);
+    gScriptedDown = (count > 0);
+    if (count > 0) {
+        uint32_t expected = 0;
+        if (__atomic_compare_exchange_n(&gInjectWatchdogRunning, &expected, 1u, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+            startWd = true;
+        }
+    }
+    IOLockUnlock(lk);
+    publish(count, out);
+    if (count > 0) touchTickleUserActivity();
+    if (startWd) {
+        thread_t t = nullptr;
+        if (kernel_thread_start(injectWatchdogThread, nullptr, &t) == KERN_SUCCESS) thread_deallocate(t);
+        else __atomic_store_n(&gInjectWatchdogRunning, 0u, __ATOMIC_RELEASE);
+    }
+    return 0;
+}
+
+extern "C" void sheng_touch_inject_status(uint32_t *activeCount, uint32_t *autoReleases) {
+    IOLock *lk = ensureLock(&gInjectLock);
+    if (!lk) {
+        if (activeCount) *activeCount = 0;
+        if (autoReleases) *autoReleases = 0;
+        return;
+    }
+    IOLockLock(lk);
+    if (activeCount) *activeCount = gInjectState.active_count;
+    if (autoReleases) *autoReleases = gInjectState.auto_releases;
+    IOLockUnlock(lk);
 }
 
 extern "C" void native_touch_probe(void) {

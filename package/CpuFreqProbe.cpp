@@ -97,6 +97,9 @@ void sched_perfcontrol_update_recommended_cores(uint32_t recommended_cores) __at
 void armcpu_psci_set_parked_mask(uint32_t mask) __attribute__((weak_import));
 int armcpu_spi_park_to_boot(int park) __attribute__((weak_import));
 uint64_t sheng_cpu_idle_mach(int cpu);
+#ifdef KERNEL
+uint64_t sheng_cpu_active_mach(int cpu) __attribute__((weak_import));
+#endif
 }
 static_assert(sizeof(native_cpufreq_rec) == 32, "cpufreq record");
 enum {kCpuFreqRing = 32768};   // BootDiagExport.c CpuFreqRing
@@ -328,16 +331,13 @@ struct MemBcmState {
     BcmInfo mc0, sh0, acv;
     bool ready;
     bool inFlight;
-    bool stalled;
     unsigned inFlightCmds;
-    uint32_t stallPolls;
     uint32_t pendingTier, pendingMc0, pendingSh0, pendingAcv;
     uint32_t tier, mc0Vote, sh0Vote, acvVote, sends;
     // For the mem_bcm line: the tier the load last asked for, the cap it met, the windows in which the cap won, and the votes that
     // did not complete in time or could not be sent.
     uint32_t wantTier, capTier, clamps, fails;
 };
-constexpr uint32_t kMemBcmStallDisablePolls = 8u;
 MemBcmState gMemBcm;
 
 // Published independently of the diagnostic ring. Only the sampler touches EPSS; readers copy under gLock.
@@ -585,10 +585,7 @@ bool memBcmTcsComplete(unsigned cmdCount) {
 void reclaimMemBcmInFlight() {
     if (!gMemBcm.ready || !gMemBcm.rscVa || !gMemBcm.inFlight) return;
     // The governor retains the lock until completion; never reacquire here.
-    if (!memBcmTcsComplete(gMemBcm.inFlightCmds)) {
-        if (gMemBcm.stallPolls < UINT32_MAX) ++gMemBcm.stallPolls;
-        return;
-    }
+    if (!memBcmTcsComplete(gMemBcm.inFlightCmds)) return;
     QcomRpmhWrite writes[16];
     const unsigned m = qcom_rpmh_finish(&gMemBcm.layout, kRscSharedTcs, writes, 16);
     for (unsigned i = 0; i < m; ++i) wr32(gMemBcm.rscVa, kRscTcsOffset + writes[i].offset, writes[i].value);
@@ -599,10 +596,6 @@ void reclaimMemBcmInFlight() {
     ++gMemBcm.sends;
     gMemBcm.inFlight = false;
     gMemBcm.inFlightCmds = 0;
-    // If shared TCS 2 stalled repeatedly before draining, stop re-entering it
-    // so boot/runtime SMMU and RPMh clients are not repeatedly starved.
-    if (gMemBcm.stallPolls >= kMemBcmStallDisablePolls) gMemBcm.stalled = true;
-    gMemBcm.stallPolls = 0;
     sm8550_apps_smmu_unlock();
 }
 
@@ -610,7 +603,7 @@ bool sendMemBcmTier(uint32_t tier) {
     if (!gMemBcm.ready || !gMemBcm.rscVa || tier > 2) return false;
     if (!sm8550_apps_smmu_lock || !sm8550_apps_smmu_unlock) return false;
     reclaimMemBcmInFlight();
-    if (gMemBcm.inFlight || gMemBcm.stalled) return false;
+    if (gMemBcm.inFlight) return false;
     // SM8550 4-channel LPDDR5X-8400 aggregate peak (~67.2 GB/s); with real cmd-db unit=4,200,000 B/s,
     // 68,800,000 kB/s maps to 0x3fff (16383, max DDR/LLCC OPP) and 34,400,000 kB/s to ~8191 (mid).
     // ACV is SM8550 fixed perfmode BCM (BIT(3) = 8 per pinned a6xx_catalog.c / ShengGmuVotesSource.h).
@@ -914,9 +907,21 @@ void quiesceForSleep() {
     }
 }
 
+static inline bool sampleCpuActiveMach(int cpu, uint64_t *out) {
+#ifdef KERNEL
+    if (&sheng_cpu_active_mach) { *out = sheng_cpu_active_mach(cpu); return true; }
+#else
+    (void)cpu; (void)out;
+#endif
+    return false;
+}
+
 void governorThread(void *, wait_result_t) {
-    uint64_t lastIdle[kCpus] = {}, lastT = mach_absolute_time();
-    for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+    uint64_t lastIdle[kCpus] = {}, lastActive[kCpus] = {}, lastT = mach_absolute_time();
+    for (unsigned c = 0; c < kCpus; ++c) {
+        lastIdle[c] = sheng_cpu_idle_mach((int)c);
+        (void)sampleCpuActiveMach((int)c, &lastActive[c]);
+    }
     unsigned cur[3] = {};
     uint64_t downNs[3] = {}, quietNs[3] = {};
     bool ready[3] = {};
@@ -1026,7 +1031,10 @@ void governorThread(void *, wait_result_t) {
             haveSubmit = false;
             submits = gpuSubmitCount();
             lastT = mach_absolute_time();
-            for (unsigned c = 0; c < kCpus; ++c) lastIdle[c] = sheng_cpu_idle_mach((int)c);
+            for (unsigned c = 0; c < kCpus; ++c) {
+                lastIdle[c] = sheng_cpu_idle_mach((int)c);
+                (void)sampleCpuActiveMach((int)c, &lastActive[c]);
+            }
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
         const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
@@ -1075,7 +1083,14 @@ void governorThread(void *, wait_result_t) {
         for (unsigned c = 0; c < kCpus; ++c) {
             const uint64_t idle = sheng_cpu_idle_mach((int)c), di = idle - lastIdle[c];
             lastIdle[c] = idle;
-            const uint64_t b = di >= dt ? 0 : (dt - di) * 1000 / dt;
+            uint64_t busyTicks = di >= dt ? 0 : dt - di;
+            uint64_t act = 0;
+            if (sampleCpuActiveMach((int)c, &act)) {
+                const uint64_t da = act >= lastActive[c] ? (act - lastActive[c]) : 0;
+                lastActive[c] = act;
+                if (da < busyTicks) busyTicks = da;
+            }
+            const uint64_t b = busyTicks * 1000 / dt;
             const int d = kCpuDomain[c];
             cpuBusy[c] = (uint32_t)b;
             sumBusyPm += (uint32_t)b;
@@ -1658,7 +1673,7 @@ extern "C" void sheng_cpufreq_probe(void) {
     static const char kArgIdleL3Save[] CF_RO_CONST = "cpufreq-idle-l3-save";
     PE_parse_boot_argn(kArgIdleL3Save, &idleL3Save, sizeof(idleL3Save));
     gIdleL3Save = (idleL3Save != 0);
-    unsigned brightSave = 1;
+    unsigned brightSave = 0;
     static const char kArgBrightSave[] CF_RO_CONST = "cpufreq-bright-save";
     PE_parse_boot_argn(kArgBrightSave, &brightSave, sizeof(brightSave));
     __atomic_store_n(&sheng_bright_save, brightSave != 0 ? 1u : 0u, __ATOMIC_RELEASE);

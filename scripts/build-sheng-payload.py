@@ -138,7 +138,8 @@ def build_gpt_test_disk(esp_dir, payload_image):
     """GPT disk via sgdisk: p1 = ESP with UniXNU only, p2 named userdata."""
     import re
     block = 512
-    sgdisk = '/opt/homebrew/opt/gptfdisk/bin/sgdisk'
+    import shutil as _shutil
+    sgdisk = _shutil.which('sgdisk') or '/opt/local/bin/sgdisk' if Path('/opt/local/bin/sgdisk').is_file() else '/opt/homebrew/opt/gptfdisk/bin/sgdisk'
     if TEST_DISK.exists():
         TEST_DISK.unlink()
     with TEST_DISK.open('wb') as f:

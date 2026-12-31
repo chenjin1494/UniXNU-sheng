@@ -30,10 +30,8 @@
 #include <mach/kmod.h>
 #include <mach/mach_time.h>
 #include <pexpert/pexpert.h>
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/pwr_mgt/IOPM.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 #include "ThermalLevel.h"
 
 extern kmod_info_t g_kernel_kmod_info;
@@ -66,16 +64,13 @@ thermal_level_state gLevel;
 thermal_level_ext_state gExt;
 thermal_level_use gUse;
 uint64_t gLastAbs, gMinIntervalAbs;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr uint64_t kIopmClearHoldNs = 10ull * NSEC_PER_SEC;
 int32_t gIopmNotifiedVal = -1;
 bool gIopmClearPending = false;
 uint64_t gIopmClearSinceNs = 0;
 volatile uint32_t gOverTempSent = 0;
-#endif
 
 void notifyThermalRootDomain(unsigned level) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     IOPMrootDomain *root = IOService::getPMRootDomain();
     if (!root || !gLock) return;
     const uint32_t rawIopm = thermal_level_iopm_warning(level);
@@ -135,9 +130,6 @@ void notifyThermalRootDomain(unsigned level) {
     } else {
         __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
     }
-#else
-    (void)level;
-#endif
 }
 
 // The level now. Called with gLock held.
@@ -281,12 +273,10 @@ extern "C" void sheng_thermal_level_probe(void) {
     if (mode != 1 || native_thermal_level_state) return;
     thermal_level_init(&gLevel);
     thermal_level_ext_init(&gExt);
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     gIopmNotifiedVal = -1;
     gIopmClearPending = false;
     gIopmClearSinceNs = 0;
     __atomic_store_n(&gOverTempSent, 0u, __ATOMIC_RELEASE);
-#endif
     __atomic_store_n(&sheng_thermal_pressure_level, THERMAL_LEVEL_NOMINAL, __ATOMIC_RELEASE);
     // Without readings there is nothing to say: the level stays unwritten, as without this file.
     if (!sheng_thermal_sample || !&native_thermal_info[0] || !&native_thermal_now[0] || (native_thermal_info[0] != 1 && native_thermal_info[0] != 2)) {

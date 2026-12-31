@@ -374,11 +374,11 @@ static void test_gold_shed_mt_release(void)
 
 static void test_game_knee_policy(void)
 {
-    struct sheng_game_knee_state st = {0, 0};
+    struct sheng_game_knee_state st = {0};
 
     /* Disabled resets state cleanly and never activates. */
     assert(sheng_game_knee_update(&st, 0, 1, 900u, 500u, 500u) == 0);
-    assert(st.active == 0u && st.duty == 0u);
+    assert(st.active == 0u && st.duty == 0u && st.hold_ticks == 0u && st.cooldown_ticks == 0u);
 
     /* Desktop (!render_framing) or GPU < 800 pm: never engages. */
     for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 0, 950u, 500u, 500u) == 0);
@@ -391,46 +391,79 @@ static void test_game_knee_policy(void)
     for (int i = 0; i < 20; ++i) assert(sheng_game_knee_update(&st, 1, 1, 950u, 600u, 780u) == 0);
     assert(st.active == 0u && st.duty == 0u);
 
-    /* Truly GPU-bound (gpu_busy >= 800, d1 < 750, d2 < 780): engages on tick 5 (duty reaches 10). */
+    /* Truly GPU-bound (gpu_busy >= 800, d1 < 750, d2 < 780): engages on tick 5 (duty reaches 10) with ~500 ms hold. */
     for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 1, 800u, 600u, 650u) == 0);
     assert(sheng_game_knee_update(&st, 1, 1, 800u, 600u, 650u) == 1);
-    assert(st.active == 1u && st.duty == 10u);
+    assert(st.active == 1u && st.duty == 10u && st.hold_ticks == SHENG_GAME_KNEE_HOLD_TICKS);
 
     /* Saturates at 16 and holds down to gpu_busy >= 720 (even if d1/d2 rise moderately to 820/850 < 880/900). */
     for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 1, 880u, 820u, 850u) == 1);
-    assert(st.duty == 16u);
+    assert(st.duty == 16u && st.hold_ticks == SHENG_GAME_KNEE_HOLD_TICKS);
     for (int i = 0; i < 5; ++i) assert(sheng_game_knee_update(&st, 1, 1, 720u, 879u, 899u) == 1);
-    assert(st.active == 1u && st.duty == 16u);
+    assert(st.active == 1u && st.duty == 16u && st.hold_ticks == SHENG_GAME_KNEE_HOLD_TICKS);
 
-    /* Drops below 720 while still framing: decays -1/tick and exits at duty <= 3 (13 ticks). */
+    /* Brief GPU dip (< 500 ms) holds active steady without decaying duty, and a single >= 720 tick refreshes hold. */
+    for (int i = 0; i < 30; ++i) assert(sheng_game_knee_update(&st, 1, 1, 650u, 600u, 650u) == 1);
+    assert(st.active == 1u && st.duty == 16u && st.hold_ticks == SHENG_GAME_KNEE_HOLD_TICKS - 30u);
+    assert(sheng_game_knee_update(&st, 1, 1, 720u, 600u, 650u) == 1);
+    assert(st.hold_ticks == SHENG_GAME_KNEE_HOLD_TICKS);
+
+    /* Sustained drop below 720 exhausts ~500 ms hold, then decays -1/tick and exits at duty <= 3 with cooldown. */
+    for (unsigned i = 0; i < SHENG_GAME_KNEE_HOLD_TICKS; ++i)
+        assert(sheng_game_knee_update(&st, 1, 1, 719u, 600u, 650u) == 1);
+    assert(st.active == 1u && st.duty == 16u && st.hold_ticks == 0u);
     for (int i = 0; i < 12; ++i) assert(sheng_game_knee_update(&st, 1, 1, 719u, 600u, 650u) == 1);
     assert(st.duty == 4u);
     assert(sheng_game_knee_update(&st, 1, 1, 719u, 600u, 650u) == 0);
-    assert(st.active == 0u && st.duty == 3u);
+    assert(st.active == 0u && st.duty == 3u && st.cooldown_ticks == SHENG_GAME_KNEE_COOLDOWN_TICKS);
 
-    /* P-core saturation (d1 >= 880 or d2 >= 900) IMMEDIATELY releases active knee in 1 tick and clears duty! */
+    /* Re-entry is suppressed during ~500 ms cooldown even if GPU immediately spikes back to 900. */
+    for (unsigned i = 0; i < SHENG_GAME_KNEE_COOLDOWN_TICKS; ++i)
+        assert(sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u) == 0);
+    assert(st.cooldown_ticks == 0u && st.active == 0u);
+
+    /* P-core saturation (d1 >= 880 or d2 >= 900) IMMEDIATELY releases active knee in 1 tick, clears duty, and arms cooldown! */
     for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
     assert(st.active == 1u);
     assert(sheng_game_knee_update(&st, 1, 1, 900u, 880u, 600u) == 0);
-    assert(st.active == 0u && st.duty == 0u);
+    assert(st.active == 0u && st.duty == 0u && st.hold_ticks == 0u && st.cooldown_ticks == SHENG_GAME_KNEE_COOLDOWN_TICKS);
+    /* Cannot flicker back on during cooldown. */
+    for (unsigned i = 0; i < SHENG_GAME_KNEE_COOLDOWN_TICKS; ++i)
+        assert(sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u) == 0);
     for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
     assert(st.active == 1u);
     assert(sheng_game_knee_update(&st, 1, 1, 900u, 600u, 900u) == 0);
-    assert(st.active == 0u && st.duty == 0u);
+    assert(st.active == 0u && st.duty == 0u && st.cooldown_ticks == SHENG_GAME_KNEE_COOLDOWN_TICKS);
 
-    /* Leaving game (!render_framing) decays faster (-2/tick) to exit cleanly. */
+    /* 16 Hz HKRPG flicker stress: alternating 6 GPU-bound ticks + 2 P-core saturation ticks over 1.6 s (200 ticks)
+     * must produce ZERO re-entry churn after initial release (no mem_bcm tier 1<->2 oscillation). */
+    st = (struct sheng_game_knee_state){0};
+    for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 920u, 550u, 580u);
+    assert(st.active == 1u);
+    unsigned transitions = 0u;
+    int prev = 1;
+    for (int tick = 0; tick < 200; ++tick) {
+        const uint32_t d1 = ((tick % 8) < 2) ? 910u : 550u;
+        const int cur = sheng_game_knee_update(&st, 1, 1, 920u, d1, 580u);
+        if (cur != prev) { ++transitions; prev = cur; }
+    }
+    assert(transitions == 1u && prev == 0);
+
+    /* Leaving game (!render_framing) clears hold/cooldown and decays faster (-2/tick) to exit cleanly. */
+    st = (struct sheng_game_knee_state){0};
     for (int i = 0; i < 6; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
     assert(st.active == 1u && st.duty == 12u);
     for (int i = 0; i < 4; ++i) assert(sheng_game_knee_update(&st, 1, 0, 900u, 600u, 600u) == 1);
-    assert(st.duty == 4u);
+    assert(st.duty == 4u && st.hold_ticks == 0u);
     assert(sheng_game_knee_update(&st, 1, 0, 900u, 600u, 600u) == 0);
     assert(st.active == 0u && st.duty == 2u);
 
     /* Rollback disabled clears active latch immediately. */
+    st = (struct sheng_game_knee_state){0};
     for (int i = 0; i < 5; ++i) (void)sheng_game_knee_update(&st, 1, 1, 900u, 600u, 600u);
     assert(st.active == 1u);
     assert(sheng_game_knee_update(&st, 0, 1, 900u, 600u, 600u) == 0);
-    assert(st.active == 0u && st.duty == 0u);
+    assert(st.active == 0u && st.duty == 0u && st.hold_ticks == 0u && st.cooldown_ticks == 0u);
 
     /* Raised domain V/F efficiency-knee floors: d2 >= 2323.2 MHz, d1 >= 1920.0 MHz, d0 untouched. */
     assert(sheng_game_knee_cap_khz(2u, 2956800u, 75000, 75000, 0, 1) == 2956800u);

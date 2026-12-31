@@ -149,7 +149,6 @@ extern int native_ufs_part_read(uint32_t, uint64_t, uint32_t, void *) __attribut
 extern int native_ufs_log_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
 extern uint64_t native_ufs_export_blocks(void) __attribute__((weak_import));
 extern int native_ufs_export_write(uint64_t, uint32_t, const void *) __attribute__((weak_import));
-extern size_t sheng_charge_diag_export(char *, size_t) __attribute__((weak_import));
 extern int native_ufs_log_sync(void) __attribute__((weak_import));
 // The display driver's last refused swap (LegacyDisplayProbe.cpp): counts, reason, layer state/options, request size, surface slots and the surface.
 extern volatile uint32_t native_legacy_swap_accepted_count __attribute__((weak_import));
@@ -2362,14 +2361,6 @@ static size_t compose(char *out, size_t cap, uint32_t slot, unsigned now) {
       snprintf(row, sizeof row, boot_log_dc_fmt_19,
                a[22], a[23], a[24], a[25], a[26], a[27]);
       at = put(out, at, cap, row, sizeof row);
-      if (sheng_charge_diag_export) {
-        char cdiag[320];
-        if (sheng_charge_diag_export(cdiag, sizeof cdiag) > 0) {
-          char crow[352];
-          snprintf(crow, sizeof crow, "[charge policy] %s", cdiag);
-          at = put(out, at, cap, crow, sizeof crow);
-        }
-      }
     }
   }
   // Speaker playback (AudioProbe.cpp): stage (70 done; negative: the failing step), last DSP status, DSP answers, buffer map handle,
@@ -2961,7 +2952,7 @@ static const struct {const char *prefix; uint8_t group;} log_tags[] = {
   {"audio", LogAudio}, {"mic", LogAudio}, {"amps", LogAudio}, {"adsp", LogAudio},
   {"touch", LogInput}, {"hid", LogInput},
   {"video", LogVideo},
-  {"thermal", LogPower}, {"board clock", LogPower}, {"battery", LogPower}, {"charger", LogPower}, {"charge policy", LogPower}, {"pmic", LogPower}, {"usb ucsi", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
+  {"thermal", LogPower}, {"board clock", LogPower}, {"battery", LogPower}, {"charger", LogPower}, {"clocks", LogPower}, {"cpu", LogPower},
 };
 static unsigned log_tag_group(const char *tag) {
   for (unsigned i = 0; i < sizeof log_tags / sizeof log_tags[0]; ++i)

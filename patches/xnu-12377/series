@@ -26,3 +26,8 @@ sheng-platform-sleep.patch
 sheng-psci-idle.patch
 sheng-cpu-sched-ccidx.patch
 sheng-tmp-dyld-initial-page-workaround.patch
+ipados-addon-release-exec.patch
+sheng-rootless-jb.patch
+sheng-xnusu.patch
+sheng-prime-idle-fg.patch
+sheng-amfi-interpose.patch

@@ -38,7 +38,6 @@ static uint64_t psci(uint64_t fid, uint64_t a1) {
 }
 
 static int platform_off_available, platform_reset_available;
-volatile uint32_t boot_reset_platform_state[3];  // [0]=installed, [1]=off_avail, [2]=reset_avail
 static int platform_power_invoke(uint32_t fid) {
   const int64_t status = (int64_t)psci(fid, 0);
   // A completed PSCI transition never returns to this kernel.
@@ -57,9 +56,6 @@ void boot_reset_install_platform(void) {
   int (*expected)(unsigned) = NULL;
   const int installed = __atomic_compare_exchange_n(&PE_halt_restart, &expected,
       platform_halt_restart, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE);
-  boot_reset_platform_state[0] = (uint32_t)(installed ? 1 : 2);
-  boot_reset_platform_state[1] = (uint32_t)(platform_off_available ? 1 : 0);
-  boot_reset_platform_state[2] = (uint32_t)(platform_reset_available ? 1 : 0);
   IOLog("[power] platform handler %s off=%d reset=%d\n",
         installed ? "installed" : "retained", platform_off_available, platform_reset_available);
 }
@@ -138,6 +134,19 @@ int boot_reset_mark_bootloader(char *text, unsigned cap) {
   if (m.f.owner != m.a.ee) {snprintf(text, cap, "mark refused: apid %d is owned by EE %d", m.f.apid, m.f.owner); unmap_all(&m); return 5;}
   rc = br_set_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
   snprintf(text, cap, "mark: cell %02x -> %02x rc=%d", before, after, rc);
+  unmap_all(&m);
+  return rc ? 10 + rc : 0;
+}
+
+// Clears "bootloader" from the reboot-reason cell and verifies it, without restarting.
+int boot_reset_clear_bootloader(char *text, unsigned cap) {
+  struct reset_maps m;
+  uint8_t before = 0xff, after = 0xff;
+  int rc = open_maps(&m, 1);
+  if (rc) {snprintf(text, cap, "clear refused: open=%d find=%d", rc, m.find); unmap_all(&m); return rc;}
+  if (m.f.owner != m.a.ee) {snprintf(text, cap, "clear refused: apid %d is owned by EE %d", m.f.apid, m.f.owner); unmap_all(&m); return 5;}
+  rc = br_clear_bootloader(m.obs, m.chn, &m.a, m.f.apid, &before, &after);
+  snprintf(text, cap, "clear: cell %02x -> %02x rc=%d", before, after, rc);
   unmap_all(&m);
   return rc ? 10 + rc : 0;
 }

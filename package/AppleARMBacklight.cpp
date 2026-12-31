@@ -15,6 +15,7 @@
 // timer on the service's own work loop. iPadOS 27 reads a nits range and sets brightness-nits (signed 16.16) instead, and ramps by itself.
 #include <IOKit/IOService.h>
 #include <IOKit/IOLib.h>
+#include <IOKit/IOLocks.h>
 #include <IOKit/IODeviceMemory.h>
 #include <IOKit/IOMemoryDescriptor.h>
 #include <IOKit/IOWorkLoop.h>
@@ -30,11 +31,8 @@
 #include "LidClamshell.h"
 #include "ShengPowerPolicy.h"
 #include "ShengDisplayStandby.h"
-#include "ShengWake.h"
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #include <IOKit/IOMessage.h>
 #include <IOKit/pwr_mgt/RootDomain.h>
-#endif
 
 // [0] stage (1 mapped, 2 engines ready, 3 published, 4 published as AppleARMBacklight, negative: the step that failed), [1] brightness requests, [2] last level written,
 // [3] level read back from engine a at start, [4] from engine b, [5] transfer errors, [6] last M_IRQ status of a failed transfer,
@@ -49,11 +47,27 @@ extern "C" {volatile int32_t native_backlight_request[6];}
 // [2] eng B readback, [3] disable writes ok, [4] enable writes ok, [5] live enabled mask (bit 0/1).
 extern "C" {volatile uint32_t native_backlight_bl_en[6];}
 extern "C" int armcpu_spi_attach(uint32_t, bool, void (*)(void *), void *, uint32_t *, uint64_t *) __attribute__((weak_import));
-// The frames the display shows (GopFramebuffer NativeLegacyDisplay.cpp): [7] copies, [9] flips, [10] latches.
-extern "C" volatile uint32_t native_legacy_swapstat[16] __attribute__((weak_import));
-extern "C" volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern "C" void sheng_als_notify_manual(int32_t nits_16_16) __attribute__((weak_import));
 extern "C" void sheng_als_notify_display(int active) __attribute__((weak_import));
+extern "C" __attribute__((weak, visibility("hidden"))) void sheng_imu_notify_display(int) {}
+extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen);
+// Hidden weak defaults satisfy static arm64e kernel links (and iPadOS builds without ShengSleep/GopFramebuffer
+// wake hooks) without emitting chained-fixup imports; strong external definitions override them automatically.
+// MMIO readiness uses a backlight-private symbol so it can never masquerade as a shared
+// standby MMIO readiness hook for other static-link consumers (e.g. GopFramebuffer).
+static volatile uint32_t gCycleFrameApiStubHit;
+static volatile uint32_t gWakeFrameApiStubHit;
+extern "C" __attribute__((weak, visibility("hidden"))) volatile uint32_t sheng_system_sleeping = 0;
+extern "C" __attribute__((weak, visibility("hidden"))) bool sheng_backlight_display_mmio_ready(void) { return true; }
+extern "C" __attribute__((weak, visibility("hidden"))) uint32_t sheng_display_standby_wake_gen(void) { return 0u; }
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_legacy_display_has_confirmed_cycle_frame(uint32_t, bool) {
+    __atomic_store_n(&gCycleFrameApiStubHit, 1u, __ATOMIC_RELAXED);
+    return false;
+}
+extern "C" __attribute__((weak, visibility("hidden"))) bool native_legacy_display_has_confirmed_wake_frame(uint32_t) {
+    __atomic_store_n(&gWakeFrameApiStubHit, 1u, __ATOMIC_RELAXED);
+    return false;
+}
 
 namespace {
 constexpr uint64_t kGcc = 0x100000, kSeA = 0xa84000, kSeB = 0x988000;
@@ -68,14 +82,8 @@ constexpr uint8_t kAddress = 0x11, kBrtLsb = SHENG_KTZ8866_REG_BRT_LSB, kBrtMsb 
 // scale, not an absolute brightness. kMidNits is CoreBrightness's own default.
 // Match SharkyWoA Adreno740-KMD g_PctToDbv[101] (linear DBV 100..2047 over KTZ8866 hardware exponential mode
 // BLED_MAP=0, 1.003040572^code): 0% slider stays dim-readable at DBV 100 (~1.355 nits) instead of turning BL_EN off.
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 constexpr uint32_t kMinNits = 1, kMinMilliNits = 1355, kMinLevel = 100;
 constexpr uint32_t kMidNits = 114, kMaxNits = 500, kMaxLevel = 2047;
-#else
-constexpr uint32_t kMinNits = 2;
-constexpr uint32_t kMidNits = 140, kMaxNits = 500, kMaxLevel = 2047;
-#endif
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
 #ifdef __APPLE__
 #define SHENG_BL_RO_CONST __attribute__((section("__DATA_CONST,__const")))
 #else
@@ -91,7 +99,6 @@ static const int32_t kMacMarketingTable[17] SHENG_BL_RO_CONST = {
     0x0071fcee, 0x00a516c9, 0x00ef18d5, 0x01593ba6,  // DBV 1560, 1682, 1804, 1925
     (int32_t)(kMaxNits << 16),                       // DBV 2047 (500 nits)
 };
-#endif
 constexpr uint32_t kStepMs = 16, kPollMs = 1, kStepDeadlineMs = 25, kAttachMs = 250, kAttachTries = 240;
 
 struct Window {IOMemoryMap *map; volatile uint32_t *va;};
@@ -111,16 +118,78 @@ volatile uint32_t gSystemAsleep;
 // again after a frame with a surface came: the panel is dark too. gDisplayOn is 1 once such a frame came, so that a system wake that
 // ends with the display still off leaves the panel dark.
 volatile uint32_t gDisplayOff, gDisplayOn = 1;
-// 1 from the has-powered-on notification or the display coming on until then, with the display's frame count and the time.
-volatile uint32_t gWaking, gWakeFrames;
+// 1 from the has-powered-on notification or the display coming on until confirmed presentation or fallback timeout.
+// gSystemAsleep tracks PM sleep separately from gWaitingForFrame so a wake while displayOn==0 still arms later display(true).
+volatile uint32_t gWaitingForFrame, gWaking, gArmedWakeGen;
+volatile uint64_t gArmSeq;
 volatile uint64_t gWakeAt;
-// Telemetry for setProperties requests (read on work loop only for IORegistry publishing).
-volatile uint32_t gSetPropsCount, gLastReqGoal, gLastReqKey;
 // The wake timer of the running service, armed by the has-powered-on notification.
 IOTimerEventSource *volatile gWakeTimer;
-uint32_t shownFrames(bool &counted) {
-    counted = &native_legacy_swapstat != nullptr;
-    return counted ? native_legacy_swapstat[7] + native_legacy_swapstat[9] + native_legacy_swapstat[10] : 0;
+bool isSystemSleeping() {
+    return __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE) != 0u;
+}
+bool isDisplayMmioReady() {
+    return sheng_backlight_display_mmio_ready();
+}
+uint32_t currentWakeGen() {
+    return sheng_display_standby_wake_gen();
+}
+// gBacklightStateLock serializes all eligibility flags, timer arming/cancellation, ALS active-state
+// publication, wake timestamps, and armSeq transitions across PM, lid, display-swap, and wakeFired() callbacks.
+IOLock *volatile gBacklightStateLock;
+struct BacklightStateGuard {
+    IOLock *lock;
+    BacklightStateGuard() : lock(__atomic_load_n(&gBacklightStateLock, __ATOMIC_ACQUIRE)) {
+        if (lock) IOLockLock(lock);
+    }
+    ~BacklightStateGuard() {
+        if (lock) IOLockUnlock(lock);
+    }
+};
+// Serialize every gLidTimer submission under gBacklightStateLock so concurrent IOTimerEventSource
+// calloutGeneration increments cannot overwrite a newer pending submission with a stale generation.
+void scheduleLidTimerLocked() {
+    if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+}
+void scheduleLidTimer() {
+    BacklightStateGuard guard;
+    scheduleLidTimerLocked();
+}
+void notifyAlsDisplayLocked(int active) {
+    if (&sheng_als_notify_display) sheng_als_notify_display(active);
+    if (&sheng_imu_notify_display) sheng_imu_notify_display(active);
+}
+void armWakeForGenLocked(uint32_t wakeGen) {
+    gWakeAt = mach_absolute_time();
+    __atomic_store_n(&gWaitingForFrame, 1u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gArmedWakeGen, wakeGen, __ATOMIC_RELEASE);
+    const uint64_t seq = __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+    __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
+    if (IOTimerEventSource *timer = gWakeTimer) {
+        timer->setTimeoutMS(20);
+    } else if (lid_backlight_can_commit_wake(
+                   seq, __atomic_load_n(&gArmSeq, __ATOMIC_ACQUIRE),
+                   wakeGen, currentWakeGen(),
+                   __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u,
+                   __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u,
+                   __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u,
+                   isSystemSleeping(), isDisplayMmioReady())) {
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWaitingForFrame, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+        notifyAlsDisplayLocked(1);
+        scheduleLidTimerLocked();
+    }
+}
+inline bool backlightEligibleDarkLocked() {
+    const bool displayOffOrWaiting = __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0u ||
+                                     __atomic_load_n(&gWaitingForFrame, __ATOMIC_ACQUIRE) != 0u;
+    return lid_backlight_should_arm_on_display(
+        displayOffOrWaiting,
+        __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u,
+        __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u,
+        isSystemSleeping()) &&
+        __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u;
 }
 
 bool mapWindow(Window &w, uint64_t base, uint64_t size) {
@@ -164,11 +233,13 @@ class ShengBacklight : public IOService {
     OSDeclareDefaultStructors(ShengBacklight)
     // What one engine is doing: reading the level + BL_EN at start, then writing LSB/MSB and gating BL_EN bit 6 on 0/non-zero transitions.
     enum Step : uint8_t {StepNone, StepReadLsb, StepReadMsb, StepReadBlEn, StepWriteBlEnPre, StepWriteLsb, StepWriteMsb, StepWriteBlEnPost};
-    struct Engine : ShengWriteState {
+    enum : uint8_t {kMaxWriteRetries = 3};
+    struct Engine {
         GeniI2c bus;
         Step step;
-        bool started, usable, blEnValid, blEnabled;
-        uint8_t lsb, blEnBase;
+        bool started, usable, blEnValid, blEnabled, writeFailed;
+        uint8_t lsb, blEnBase, writeRetries;
+        int32_t written;
         uint32_t sending;
         uint64_t deadline;
     };
@@ -176,30 +247,9 @@ class ShengBacklight : public IOService {
     IOWorkLoop *loop = nullptr;
     IOTimerEventSource *fade = nullptr, *tick = nullptr, *attachTimer = nullptr, *request = nullptr, *lid = nullptr, *wake = nullptr;
     IOInterruptEventSource *inbox = nullptr;
-    uint32_t level = 0, lastNonZeroLevel = kMaxLevel / 2, from = 0, to = 0, target = 0, attachTries = 0, wakeRestores = 0;
+    uint32_t level = 0, from = 0, to = 0, target = 0, attachTries = 0;
     uint64_t start = 0, period = 0;
-    bool irqMode = false, published = false, blEnGate = false;
-    void diagnostics() {
-        if (!published) return;
-        setProperty("ShengBlanked", __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0);
-        setProperty("ShengDisplayOn", __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE), 32);
-        setProperty("ShengWaking", __atomic_load_n(&gWaking, __ATOMIC_ACQUIRE), 32);
-        setProperty("ShengLevel", level, 32);
-        setProperty("ShengLastNonZero", lastNonZeroLevel, 32);
-        setProperty("ShengBrightnessTarget", target, 32);
-        setProperty("ShengWrittenA", (uint32_t)engine[0].written, 32);
-        setProperty("ShengWrittenB", (uint32_t)engine[1].written, 32);
-        setProperty("ShengWriteErrors", (uint32_t)native_backlight_stats[5], 32);
-        setProperty("ShengBlEnGate", blEnGate ? 1u : 0u, 32);
-        setProperty("ShengBlEnA", native_backlight_bl_en[1], 32);
-        setProperty("ShengBlEnB", native_backlight_bl_en[2], 32);
-        setProperty("ShengBlEnLiveMask", native_backlight_bl_en[5], 32);
-        setProperty("ShengSetPropsCount", __atomic_load_n(&gSetPropsCount, __ATOMIC_ACQUIRE), 32);
-        setProperty("ShengLastReqGoal", __atomic_load_n(&gLastReqGoal, __ATOMIC_ACQUIRE), 32);
-        setProperty("ShengLastReqKey", __atomic_load_n(&gLastReqKey, __ATOMIC_ACQUIRE), 32);
-        setProperty("ShengWakeRestores", wakeRestores, 32);
-        setProperty("ShengPanelOff", &native_legacy_panel_off ? __atomic_load_n(&native_legacy_panel_off, __ATOMIC_ACQUIRE) : 0xffffffffu, 32);
-    }
+    bool irqMode = false, published = false, blEnGate = true;
     static uint64_t now() {return mach_absolute_time();}
     static uint64_t after(uint32_t ms) {uint64_t delta = 0; nanoseconds_to_absolutetime((uint64_t)ms * NSEC_PER_MSEC, &delta); return now() + delta;}
 
@@ -209,9 +259,7 @@ class ShengBacklight : public IOService {
         if (!e.usable || geni_i2c_busy(&e.bus)) return;
         int rc = 0;
         if (!e.started) {e.step = StepReadLsb; rc = geni_i2c_start_read(&e.bus, kBrtLsb);}
-        else if (!published) return;
-        else if (e.ready(target, now())) {
-            e.retryAt = 0;
+        else if (e.written != (int32_t)target) {
             e.sending = target;
             if (e.sending > 0 && blEnGate && e.blEnValid && !e.blEnabled) {
                 e.step = StepWriteBlEnPre;
@@ -222,13 +270,7 @@ class ShengBacklight : public IOService {
             }
         }
         else {e.step = StepNone; return;}
-        if (rc) {
-            noteFailure(i);
-            if (e.started) e.finish(false, e.sending, target, after(30));
-            else {e.started = true; e.written = -1;}
-            e.step = StepNone;
-            return;
-        }
+        if (rc) {e.step = StepNone; return;}
         e.deadline = after(kStepDeadlineMs);
     }
     void noteFailure(unsigned i) {
@@ -281,18 +323,30 @@ class ShengBacklight : public IOService {
                 e.step = StepWriteLsb;
                 break;
             }
-            e.finish(false, e.sending, target, after(30));
+            if (e.writeRetries < kMaxWriteRetries) {++e.writeRetries; e.written = -1;}
+            else {e.writeFailed = true; e.written = (int32_t)e.sending;}
             break;
         case StepWriteLsb:
             if (ok) {rc = geni_i2c_start_write(&e.bus, kBrtMsb, (uint8_t)((e.sending >> 3) & 0xff)); e.step = StepWriteMsb; break;}
-            e.finish(false, e.sending, target, after(30));
+            if (e.writeRetries < kMaxWriteRetries) {++e.writeRetries; e.written = -1;}
+            else {e.writeFailed = true; e.written = (int32_t)e.sending;}
             break;
         case StepWriteMsb:
-            e.finish(ok, e.sending, target, ok ? 0 : after(30));
-            if (ok) native_backlight_stats[2] = (int32_t)e.sending;
-            if (ok && e.sending == 0 && target == 0 && blEnGate && e.blEnValid && e.blEnabled) {
-                rc = geni_i2c_start_write(&e.bus, kBlEn, sheng_ktz8866_bl_en_value(e.blEnBase, 0));
-                if (!rc) {e.step = StepWriteBlEnPost; break;}
+            if (ok) {
+                e.writeRetries = 0;
+                e.writeFailed = false;
+                e.written = (int32_t)e.sending;
+                native_backlight_stats[2] = (int32_t)e.sending;
+                if (e.sending == 0 && target == 0 && blEnGate && e.blEnValid && e.blEnabled) {
+                    rc = geni_i2c_start_write(&e.bus, kBlEn, sheng_ktz8866_bl_en_value(e.blEnBase, 0));
+                    if (!rc) {e.step = StepWriteBlEnPost; break;}
+                }
+            } else if (e.writeRetries < kMaxWriteRetries) {
+                ++e.writeRetries;
+                e.written = -1;
+            } else {
+                e.writeFailed = true;
+                e.written = (int32_t)e.sending;
             }
             break;
         case StepWriteBlEnPost:
@@ -305,22 +359,11 @@ class ShengBacklight : public IOService {
         default:
             break;
         }
-        if (rc) {
-            noteFailure(i);
-            if (e.step == StepWriteBlEnPre || e.step == StepWriteLsb || e.step == StepWriteMsb) {
-                e.finish(false, e.sending, target, after(30));
-            } else if (e.step == StepReadMsb || e.step == StepReadBlEn) {
-                e.started = true;
-                if (e.step == StepReadMsb) e.written = -1;
-            }
-        }
+        if (rc) noteFailure(i);
         if (geni_i2c_busy(&e.bus)) {e.deadline = after(kStepDeadlineMs); return;}
         e.step = StepNone;
-        if (!published && engine[0].started && engine[1].started) {
-            publishFirst();
-            kick(0); kick(1);
-        } else kick(i);
-        if (published && (!ok || rc || e.written == (int32_t)target)) diagnostics();
+        if (!published && engine[0].started && engine[1].started) publishFirst();
+        kick(i);
     }
     void advance(unsigned i, uint32_t status) {
         Engine &e = engine[i];
@@ -332,9 +375,8 @@ class ShengBacklight : public IOService {
         bool busy = false;
         uint64_t soonest = UINT64_MAX;
         for (const Engine &e : engine) if (geni_i2c_busy(&e.bus)) {busy = true; if (e.deadline < soonest) soonest = e.deadline;}
-        for (const Engine &e : engine) if (e.retryAt && e.retryAt < soonest) soonest = e.retryAt;
-        if (soonest == UINT64_MAX) {tick->cancelTimeout(); return;}
-        if (busy && !irqMode) {tick->setTimeoutMS(kPollMs); return;}
+        if (!busy) {tick->cancelTimeout(); return;}
+        if (!irqMode) {tick->setTimeoutMS(kPollMs); return;}
         tick->wakeAtTime((AbsoluteTime)soonest);
     }
     // The work loop's view of the engines: what the interrupts gathered, in polling mode the status register itself, then deadlines.
@@ -348,7 +390,6 @@ class ShengBacklight : public IOService {
             }
             if (status) advance(i, status);
             Engine &e = engine[i];
-            if (!geni_i2c_busy(&e.bus) && e.retryAt && now() >= e.retryAt) kick(i);
             if (geni_i2c_busy(&e.bus) && now() >= e.deadline) {
                 const int result = geni_i2c_timeout(&e.bus);
                 native_backlight_stats[13] = (int32_t)(engine[0].bus.timeouts + engine[1].bus.timeouts);
@@ -380,39 +421,100 @@ class ShengBacklight : public IOService {
         if (!self || !self->published) return;
         self->setLevel(self->level);
     }
-    // After a wake or the display coming on, every 20 ms until the display shows frames again (LidClamshell.h lid_backlight_wake_ready):
-    // then the level comes back.
+    // After a wake or the display coming on, every 20 ms until generation, armSeq, PM, MMIO, and confirmation/fallback pass
+    // (LidClamshell.h lid_backlight_wake_step + lid_backlight_can_commit_wake). Queries wait-free frame confirmation outside
+    // gBacklightStateLock, then revalidates and commits darkness clearing + ALS + brightness target under gBacklightStateLock.
     static void wakeFired(OSObject *owner, IOTimerEventSource *sender) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
-        if (!self || !__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE)) return;
-        bool counted = false;
-        const uint32_t frames = shownFrames(counted);
-        uint64_t ns = 0;
-        absolutetime_to_nanoseconds(now() - gWakeAt, &ns);
-        const uint64_t ms = ns / NSEC_PER_MSEC;
-        if (!lid_backlight_wake_ready(counted, gWakeFrames, frames, ms)) {sender->setTimeoutMS(20); return;}
-        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
-        const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0;
-        if (displayOn) {
-            __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
-            if (self->level == 0 && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) && self->lastNonZeroLevel > 0) {
-                // CoreBrightness on iPadOS 27 may leave brightness at 0 across Off->ActiveOn;
-                // restore the last non-zero level once real compositor frames are flowing.
-                self->level = self->lastNonZeroLevel;
-                self->publish(self->level);
-                ++self->wakeRestores;
-                IOLog("sheng backlight: restored non-zero level %u on wake\n", self->level);
-            }
-            if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
+        if (!self) return;
+        uint64_t snapSeq = 0u, wakeAt = 0u;
+        uint32_t armedGen = 0u, liveGen = 0u;
+        {
+            BacklightStateGuard guard;
+            if (!__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE)) return;
+            snapSeq = __atomic_load_n(&gArmSeq, __ATOMIC_ACQUIRE);
+            armedGen = __atomic_load_n(&gArmedWakeGen, __ATOMIC_ACQUIRE);
+            wakeAt = gWakeAt;
+            liveGen = currentWakeGen();
         }
-        IOLog("sheng backlight: %s %llu ms after the wake or the display coming on, %u frames shown%s\n",
-              displayOn ? "panel back to its level" : "display still off, panel stays dark", ms, frames - gWakeFrames,
-              counted ? "" : " (no frame count)");
-        if (self->published) {
-            for (Engine &e : self->engine) if (e.failures > 3) e.resetBudget();
-            self->setLevel(self->level);
-            self->diagnostics();
+        // Probe cycle-frame API (runs serialized on the backlight work loop). When GopFramebuffer's
+        // strong definition is linked, use it for all wake generations including liveGen == 0u; when
+        // only the hidden weak stub is present, select the conservative blind timed fallback instead of
+        // trusting unscoped swapstat[10] deltas.
+        __atomic_store_n(&gCycleFrameApiStubHit, 0u, __ATOMIC_RELAXED);
+        const bool prewakeResult = native_legacy_display_has_confirmed_cycle_frame(liveGen, true);
+        const bool hasPrewakeCycleApi = (__atomic_load_n(&gCycleFrameApiStubHit, __ATOMIC_RELAXED) == 0u);
+        bool hasWakeOnlyApi = false;
+        bool wakeOnlyResult = false;
+        if (!hasPrewakeCycleApi && liveGen != 0u) {
+            __atomic_store_n(&gWakeFrameApiStubHit, 0u, __ATOMIC_RELAXED);
+            wakeOnlyResult = native_legacy_display_has_confirmed_wake_frame(liveGen);
+            hasWakeOnlyApi = (__atomic_load_n(&gWakeFrameApiStubHit, __ATOMIC_RELAXED) == 0u);
+        }
+        const bool useCycleApi = lid_backlight_select_cycle_mode(hasPrewakeCycleApi, hasWakeOnlyApi, liveGen);
+        const bool confirmedWake = hasPrewakeCycleApi ? prewakeResult : (hasWakeOnlyApi && liveGen != 0u && wakeOnlyResult);
+        uint64_t ns = 0;
+        absolutetime_to_nanoseconds(now() - wakeAt, &ns);
+        const uint64_t ms = ns / NSEC_PER_MSEC;
+        bool shouldLight = false;
+        {
+            BacklightStateGuard guard;
+            const uint32_t liveGen2 = currentWakeGen();
+            const bool lidClosed2 = __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u;
+            const bool displayOn2 = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+            const bool sysAsleep2 = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u;
+            const bool sysSleeping2 = isSystemSleeping();
+            const bool mmioReady2 = isDisplayMmioReady();
+            const uint64_t curSeq = __atomic_load_n(&gArmSeq, __ATOMIC_ACQUIRE);
+            if (snapSeq != curSeq) return;
+            if (armedGen != liveGen2) {
+                if (sysSleeping2 || sysAsleep2 || lidClosed2 || !displayOn2) {
+                    __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+                    __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+                } else {
+                    armWakeForGenLocked(liveGen2);
+                }
+                return;
+            }
+            if (liveGen != liveGen2) {
+                sender->setTimeoutMS(20);
+                return;
+            }
+            const enum lid_backlight_wake_action action = lid_backlight_wake_step(
+                true, lidClosed2, displayOn2, sysSleeping2 || sysAsleep2, mmioReady2,
+                confirmedWake, useCycleApi, ms);
+            if (action == LidBacklightWakeCancel) return;
+            if (action == LidBacklightWakeWait) {
+                if (sysSleeping2 || sysAsleep2 || lidClosed2 || !displayOn2) {
+                    __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+                    __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+                    if (!displayOn2 && !sysSleeping2 && !sysAsleep2) {
+                        IOLog("sheng backlight: display still off, panel stays dark\n");
+                    }
+                    return;
+                }
+                sender->setTimeoutMS(20);
+                return;
+            }
+            if (!lid_backlight_can_commit_wake(snapSeq, curSeq, armedGen, liveGen2,
+                                               lidClosed2, displayOn2, sysAsleep2, sysSleeping2, mmioReady2)) {
+                if (snapSeq == curSeq && armedGen == liveGen2 && !lidClosed2 && displayOn2 &&
+                    !sysAsleep2 && !sysSleeping2 && !mmioReady2) {
+                    sender->setTimeoutMS(20);
+                }
+                return;
+            }
+            __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWaitingForFrame, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
+            notifyAlsDisplayLocked(1);
+            shouldLight = true;
+            if (self->published) self->setLevel(self->level);
+        }
+        if (shouldLight) {
+            IOLog("sheng backlight: panel back to its level %llu ms after the wake or the display coming on%s\n",
+                  ms, confirmedWake ? " (confirmed)" : (useCycleApi ? " (idle timeout)" : " (timed fallback)"));
         }
     }
     // Attaching the two lines, retried while the GIC driver is not up yet; the engines keep working by polling meanwhile.
@@ -431,47 +533,47 @@ class ShengBacklight : public IOService {
         self->service();
     }
 
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
     // The system sleeps (platform sleep): the work loop writes the level shown again, dark, as for the lid. It has woken: the panel stays
     // dark until the display shows frames again (wakeFired). Returning at once with the notification's returnValue left 0 acknowledges
     // it; the timers carry the change, so this never waits.
     static IOReturn sleepWake(void *, void *, UInt32 message, IOService *, void *, vm_size_t) {
         if (message == kIOMessageSystemWillSleep) {
-            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
-            if (&sheng_als_notify_display) sheng_als_notify_display(0);
+            {
+                BacklightStateGuard guard;
+                __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+                __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gArmedWakeGen, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gWaitingForFrame, 1u, __ATOMIC_RELEASE);
+                notifyAlsDisplayLocked(0);
+                scheduleLidTimerLocked();
+            }
             IOLog("sheng backlight: system going to sleep, panel dark\n");
-            if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
             return kIOReturnSuccess;
         }
-        if (message == kIOMessageSystemWillNotSleep) {
-            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
-            __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
-            if (&sheng_als_notify_display && !__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) &&
-                !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) sheng_als_notify_display(1);
-            IOLog("sheng backlight: sleep cancelled, restoring panel level\n");
-            if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+        if (message == kIOMessageSystemWillNotSleep || message == kIOMessageSystemHasPoweredOn) {
+            const uint32_t wakeGen = currentWakeGen();
+            IOLog("sheng backlight: %s, reconciling wake gen=%u\n",
+                  message == kIOMessageSystemWillNotSleep ? "sleep cancelled" : "system awake", wakeGen);
+            sheng_backlight_reconcile_wake(wakeGen);
             return kIOReturnSuccess;
         }
-        if (message != kIOMessageSystemHasPoweredOn) return kIOReturnSuccess;
-        bool counted = false;
-        gWakeFrames = shownFrames(counted);
-        gWakeAt = now();
-        __atomic_store_n(&gWaking, 1u, __ATOMIC_RELEASE);
-        IOLog("sheng backlight: system awake, panel waits for the display\n");
-        if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
-        else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gSystemAsleep, 0u, __ATOMIC_RELEASE);
-              if (IOTimerEventSource *lidTimer = gLidTimer) lidTimer->setTimeoutUS(1);}
         return kIOReturnSuccess;
     }
-#endif
     void setLevel(uint32_t value) {
         const uint32_t scaled = sheng_backlight_lpm_scale(value, sheng_power_read_mode());
-        const uint32_t next = lid_backlight_level(scaled, lid_backlight_dark(__atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
-                                                                __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0,
-                                                                __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0));
-        if (next != target) for (Engine &e : engine) e.resetBudget();
-        target = next;
+        const bool dark = lid_backlight_dark(
+                              __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0,
+                              __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0 ||
+                              __atomic_load_n(&gWaitingForFrame, __ATOMIC_ACQUIRE) != 0 ||
+                              isSystemSleeping(),
+                              __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0 ||
+                              __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) == 0);
+        target = lid_backlight_level(scaled, dark);
+        for (Engine &e : engine) {
+            e.writeRetries = 0;
+            if (e.writeFailed) {e.written = -1; e.writeFailed = false;}
+        }
         kick(0); kick(1);
         armTick();
     }
@@ -488,17 +590,11 @@ class ShengBacklight : public IOService {
     // On the work loop: a fade from the level now shown to goal.
     void beginFade(uint32_t goal, uint32_t milliseconds) {
         fade->cancelTimeout();
-        if (goal > 0) lastNonZeroLevel = goal;
-        if (!__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) && goal == level && target == goal) {
-            for (Engine &e : engine) if (e.failures > 3) e.resetBudget();
-            setLevel(level);
-        }
         from = level;
         to = goal;
         start = now();
         nanoseconds_to_absolutetime((uint64_t)milliseconds * NSEC_PER_MSEC, &period);
         fadeStep(this, fade);
-        diagnostics();
     }
     static IOReturn begin(OSObject *owner, void *, void *, void *, void *) {
         ShengBacklight *self = static_cast<ShengBacklight *>(owner);   // see impersonate()
@@ -512,13 +608,7 @@ class ShengBacklight : public IOService {
     void publish(uint32_t value) {
         OSDictionary *brightness = OSDictionary::withCapacity(3), *milliNits = OSDictionary::withCapacity(3), *parameters = OSDictionary::withCapacity(2);
         OSNumber *min = OSNumber::withNumber(0ULL, 32), *max = OSNumber::withNumber(kMaxLevel, 32), *current = OSNumber::withNumber(value, 32);
-        OSNumber *minMilli = OSNumber::withNumber(
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
-            kMinMilliNits
-#else
-            kMinNits * 1000ULL
-#endif
-            , 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
+        OSNumber *minMilli = OSNumber::withNumber(kMinMilliNits, 32), *maxMilli = OSNumber::withNumber(kMaxNits * 1000ULL, 32);
         OSNumber *currentMilli = OSNumber::withNumber(milliNitsForLevel(value), 32);
         if (brightness && milliNits && parameters && min && max && current && minMilli && maxMilli && currentMilli) {
             brightness->setObject("min", min); brightness->setObject("max", max); brightness->setObject("value", current);
@@ -536,7 +626,6 @@ class ShengBacklight : public IOService {
     // product luminances from their own properties, not from the calibration dictionary: at zero the table rescales to infinity and every
     // slider position means the maximum.
     void publishCalibration() {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (OSData *marketing = OSData::withBytes(kMacMarketingTable, sizeof kMacMarketingTable)) {
             setProperty("backlight-marketing-table", marketing);
             marketing->release();
@@ -546,18 +635,6 @@ class ShengBacklight : public IOService {
             setProperty("LmaxProduct", value);
             value->release();
         }
-#else
-        const int32_t table[] = {(int32_t)(kMinNits << 16), (int32_t)(kMidNits << 16), (int32_t)(kMaxNits << 16)};
-        if (OSData *marketing = OSData::withBytes(table, sizeof table)) {
-            setProperty("backlight-marketing-table", marketing);
-            marketing->release();
-        }
-        // LmaxProduct is read as 4 bytes of 16.16. LmidProduct and LminProduct take a number as it is; as data they would be read as a float.
-        if (OSData *value = OSData::withBytes(&table[2], sizeof table[2])) {
-            setProperty("LmaxProduct", value);
-            value->release();
-        }
-#endif
         const struct {const char *key; uint32_t nits;} products[] = {{"LminProduct", kMinNits}, {"LmidProduct", kMidNits}};
         for (const auto &product : products) {
             if (OSNumber *value = OSNumber::withNumber(product.nits, 32)) {
@@ -568,14 +645,9 @@ class ShengBacklight : public IOService {
         OSDictionary *calibration = OSDictionary::withCapacity(6);
         if (!calibration) return;
         const struct {const char *key; uint32_t nits;} fields[] = {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
             {"lMinProduct", (uint32_t)kMacMarketingTable[0]}, {"lMidProduct", (uint32_t)kMacMarketingTable[12]},
             {"lMaxProduct", (uint32_t)kMacMarketingTable[16]}, {"lMinPanel", (uint32_t)kMacMarketingTable[0]},
             {"lMidPanel", (uint32_t)kMacMarketingTable[12]}, {"lMaxPanel", (uint32_t)kMacMarketingTable[16]}
-#else
-            {"lMinProduct", kMinNits << 16}, {"lMidProduct", kMidNits << 16}, {"lMaxProduct", kMaxNits << 16},
-            {"lMinPanel", kMinNits << 16}, {"lMidPanel", kMidNits << 16}, {"lMaxPanel", kMaxNits << 16}
-#endif
         };
         for (const auto &field : fields) {
             if (OSNumber *number = OSNumber::withNumber(field.nits, 32)) {
@@ -621,7 +693,6 @@ class ShengBacklight : public IOService {
         published = true;
         const int32_t read = native_backlight_stats[3] > 0 ? native_backlight_stats[3] : native_backlight_stats[4];
         level = to = target = read > 0 ? (uint32_t)read : kMaxLevel / 2;
-        lastNonZeroLevel = level > 0 ? level : kMaxLevel / 2;
         // CoreBrightness finds the backlight by backlight-control = true and takes it for the built-in display's only when
         // IOObjectConformsTo(service, "AppleARMBacklight") holds (CBDisplayContaineriOS findBacklight). Only for the built-in display
         // does CoreBrightness start the libEDR server (com.apple.libEDR.Notification) that QuartzCore's IOMFBServer sends to
@@ -647,7 +718,6 @@ class ShengBacklight : public IOService {
         const bool impersonated = control == 1 && gAppleClass;
         publishCalibration();
         publish(level);
-        diagnostics();
         registerService();
         native_backlight_stats[0] = impersonated ? 4 : 3;
         // A lid closed (or Low Power Mode active) before the service was up: apply immediately while keeping level intact.
@@ -655,6 +725,15 @@ class ShengBacklight : public IOService {
     }
 public:
     bool startBacklight(const bool usable[2]) {
+        if (!__atomic_load_n(&gBacklightStateLock, __ATOMIC_ACQUIRE)) {
+            IOLock *lock = IOLockAlloc();
+            if (!lock) return false;
+            IOLock *expected = nullptr;
+            if (!__atomic_compare_exchange_n(&gBacklightStateLock, &expected, lock, false,
+                                             __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
+                IOLockFree(lock);
+            }
+        }
         loop = IOWorkLoop::workLoop();
         fade = IOTimerEventSource::timerEventSource(this, &ShengBacklight::fadeStep);
         tick = IOTimerEventSource::timerEventSource(this, &ShengBacklight::tickFired);
@@ -668,15 +747,8 @@ public:
             loop->addEventSource(request) || loop->addEventSource(lid) || loop->addEventSource(wake)) return false;
         gLidTimer = lid;
         gWakeTimer = wake;
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (!registerSleepWakeInterest(&sleepWake, nullptr, nullptr)) IOLog("sheng backlight: no sleep/wake interest\n");
-#endif
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         uint32_t blEnArg = 1;
-#else
-        // iPadOS 27: LSB=0/MSB=0 alone verified zero glow on sheng (2026-12-18); keep BL_EN gating opt-in.
-        uint32_t blEnArg = 0;
-#endif
         PE_parse_boot_argn("backlight-bl-en", &blEnArg, sizeof blEnArg);
         blEnGate = (blEnArg != 0);
         native_backlight_bl_en[0] = blEnGate ? 1u : 0u;
@@ -705,7 +777,6 @@ public:
     // current_ratio(code) = 1.003040572^code / 500, so nits(code) = 500 * current_ratio = 1.003040572^code.
     // Q24 fixed-point powers 1.003040572^(2^k) for k = 0..10 avoid floating point in the kernel.
     static uint32_t milliNitsForLevel(uint32_t value) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         if (value == 0) return 0;
         if (value <= kMinLevel) return kMinMilliNits;
         if (value >= kMaxLevel) return kMaxNits * 1000;
@@ -719,13 +790,9 @@ public:
         }
         const uint32_t milli = (uint32_t)((acc * 1000 + (1ULL << 23)) >> 24);
         return milli < kMinMilliNits ? kMinMilliNits : milli > kMaxNits * 1000 ? kMaxNits * 1000 : milli;
-#else
-        return (uint32_t)((uint64_t)value * kMaxNits * 1000 / kMaxLevel);
-#endif
     }
-    // Signed 16.16 nits. macOS inverts the KTZ8866 exponential curve so physical luminance tracks requested nits; iPadOS keeps its proportional mapping.
+    // Signed 16.16 nits. Inverts the KTZ8866 exponential curve so physical luminance tracks requested nits on both macOS and iPadOS.
     static uint32_t levelForNits(int32_t fixed) {
-#if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         // Display-off / sleep / lid-closed still send 0 (via lid_backlight_dark). Any positive request maps onto
         // [kMinLevel..kMaxLevel] (DBV 100..2047) so slider bar 0 (kMacMarketingTable[0] = 1.355 nits) stays dim-readable.
         if (fixed <= 0) return 0;
@@ -739,12 +806,6 @@ public:
             else high = middle - 1;
         }
         return low;
-#else
-        if (fixed <= 0) return 0;
-        const uint64_t scale = (uint64_t)kMaxNits << 16;
-        const uint64_t scaled = ((uint64_t)fixed * kMaxLevel + scale / 2) / scale;
-        return scaled < 1 ? 1 : scaled > kMaxLevel ? kMaxLevel : (uint32_t)scaled;
-#endif
     }
     IOReturn setProperties(OSObject *properties) override {
         OSDictionary *dictionary = OSDynamicCast(OSDictionary, properties);
@@ -752,32 +813,24 @@ public:
         // iPadOS 27 sends signed 16.16 nits and ramps them itself (zero or less is the display going dark); iPadOS 17 sends a level and a
         // fade period in 16.16 seconds.
         uint32_t goal;
-        uint32_t keyTag = 3u;
         uint64_t milliseconds = 0;
         if (OSNumber *nits = OSDynamicCast(OSNumber, dictionary->getObject("brightness-nits"))) {
             const int32_t requestedNits = (int32_t)nits->unsigned32BitValue();
             goal = levelForNits(requestedNits);
             if (&sheng_als_notify_manual && requestedNits > 0) sheng_als_notify_manual(requestedNits);
-            keyTag = 1u;
         } else if (OSNumber *brightness = OSDynamicCast(OSNumber, dictionary->getObject("brightness"))) {
             OSNumber *fadePeriod = OSDynamicCast(OSNumber, dictionary->getObject("FadePeriod"));
             const int32_t requested = (int32_t)brightness->unsigned32BitValue();
             goal = requested < 0 ? 0 : (uint32_t)requested > kMaxLevel ? kMaxLevel : (uint32_t)requested;
             milliseconds = fadePeriod ? ((uint64_t)fadePeriod->unsigned32BitValue() * 1000) >> 16 : 0;
             if (milliseconds > 5000) milliseconds = 5000;
-            keyTag = 2u;
             if (&sheng_als_notify_manual && goal > 0) {
                 sheng_als_notify_manual((int32_t)(((uint64_t)milliNitsForLevel(goal) << 16) / 1000u));
             }
         } else {
-            __atomic_fetch_add(&gSetPropsCount, 1u, __ATOMIC_RELAXED);
-            __atomic_store_n(&gLastReqKey, keyTag, __ATOMIC_RELEASE);
             return kIOReturnSuccess;
         }
         bump(1);
-        __atomic_fetch_add(&gSetPropsCount, 1u, __ATOMIC_RELAXED);
-        __atomic_store_n(&gLastReqKey, keyTag, __ATOMIC_RELEASE);
-        __atomic_store_n(&gLastReqGoal, goal, __ATOMIC_RELEASE);
         native_backlight_request[0] = (int32_t)goal;
         native_backlight_request[1] = (int32_t)milliseconds;
         // Handed to the work loop without waiting for it (a runAction here blocks backboardd's brightness thread on the work loop's
@@ -909,22 +962,76 @@ extern "C" int sheng_i2c_hub2_xfer(uint8_t addr, uint8_t reg, uint8_t *val, int 
 
 // Re-applies the stored level on the backlight work loop when ShengPowerPolicy changes power mode (e.g. Low Power Mode).
 extern "C" void sheng_backlight_policy_refresh(void) {
-    if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+    scheduleLidTimer();
+}
+
+extern "C" void sheng_backlight_reconcile_wake(uint32_t wake_gen) {
+    BacklightStateGuard guard;
+    if (isSystemSleeping()) {
+        __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gArmedWakeGen, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gSystemAsleep, 1u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gWaitingForFrame, 1u, __ATOMIC_RELEASE);
+        notifyAlsDisplayLocked(0);
+        return;
+    }
+    // PM wake is complete: clear gSystemAsleep while keeping gWaitingForFrame dark until confirmed frame.
+    const bool wasAsleep = __atomic_exchange_n(&gSystemAsleep, 0u, __ATOMIC_ACQ_REL) != 0u;
+    if (wasAsleep) __atomic_store_n(&gWaitingForFrame, 1u, __ATOMIC_RELEASE);
+    const bool lidClosed = __atomic_load_n(&gLidClosed, __ATOMIC_ACQUIRE) != 0u;
+    const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+    const bool dark = __atomic_load_n(&gWaitingForFrame, __ATOMIC_ACQUIRE) != 0u ||
+                      __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0u;
+    if (lidClosed || !displayOn) {
+        __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        __atomic_store_n(&gArmedWakeGen, wake_gen, __ATOMIC_RELEASE);
+        notifyAlsDisplayLocked(0);
+        scheduleLidTimerLocked();
+        return;
+    }
+    if (!dark) return;
+    if (__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) && __atomic_load_n(&gArmedWakeGen, __ATOMIC_ACQUIRE) == wake_gen) {
+        return;
+    }
+    armWakeForGenLocked(wake_gen);
 }
 
 // The keyboard cover's lid (KeyboardProbe.cpp publishLid, macOS): closed, the panel goes dark; open, it shows the level asked for again.
 // Called from the keyboard thread; the work loop applies it (a timer carries it, as setProperties does a brightness), so this never waits.
 extern "C" void sheng_backlight_lid(bool closed) {
-    __atomic_store_n(&gLidClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
-    if (&sheng_als_notify_display) {
-        const int active = !closed && !__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) &&
-                           !__atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
-        sheng_als_notify_display(active);
+    bool waits = false;
+    {
+        BacklightStateGuard guard;
+        __atomic_store_n(&gLidClosed, closed ? 1u : 0u, __ATOMIC_RELEASE);
+        if (closed) {
+            __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+        } else {
+            const uint32_t liveGen = currentWakeGen();
+            if (backlightEligibleDarkLocked() &&
+                (!__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) ||
+                 __atomic_load_n(&gArmedWakeGen, __ATOMIC_ACQUIRE) != liveGen)) {
+                armWakeForGenLocked(liveGen);
+            }
+        }
+        const bool sysSleeping = isSystemSleeping();
+        const bool sysAsleep = __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE) != 0u;
+        const bool waiting = __atomic_load_n(&gWaitingForFrame, __ATOMIC_ACQUIRE) != 0u;
+        const bool displayOff = __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) != 0u;
+        const bool displayOn = __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u;
+        waits = sysSleeping || sysAsleep || waiting || displayOff || !displayOn;
+        const int alsActive = (!closed && !waits) ? 1 : 0;
+        notifyAlsDisplayLocked(alsActive);
+        scheduleLidTimerLocked();
     }
-    const bool waits = __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) || __atomic_load_n(&gSystemAsleep, __ATOMIC_ACQUIRE);
-    IOLog("sheng backlight: lid %s, panel %s\n", closed ? "closed" : "open",
-          closed ? "dark" : waits ? "dark until the display shows frames" : "back to its level");
-    if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
+    if (closed) {
+        IOLog("sheng backlight: lid closed, panel dark\n");
+    } else {
+        IOLog("sheng backlight: lid open, panel %s\n",
+              waits ? "dark until the display shows frames" : "back to its level");
+    }
 }
 
 // The display as its swaps tell (LegacyDisplayProbe.cpp, LidClamshell.h lid_display_from_swap): off at the compositor's blank frame,
@@ -933,24 +1040,45 @@ extern "C" void sheng_backlight_lid(bool closed) {
 // with a surface, so the case of a display already on returns at once; the timers carry a change to the work loop, so this never waits.
 extern "C" void sheng_backlight_display(bool on) {
     if (!on) {
-        __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
-        __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
-        if (&sheng_als_notify_display) sheng_als_notify_display(0);
-        if (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL)) return;
+        bool firstOff = false;
+        {
+            BacklightStateGuard guard;
+            __atomic_store_n(&gDisplayOn, 0u, __ATOMIC_RELEASE);
+            __atomic_add_fetch(&gArmSeq, 1ull, __ATOMIC_ACQ_REL);
+            __atomic_store_n(&gArmedWakeGen, 0u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWaitingForFrame, 1u, __ATOMIC_RELEASE);
+            __atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE);
+            firstOff = (__atomic_exchange_n(&gDisplayOff, 1u, __ATOMIC_ACQ_REL) == 0u);
+            if (firstOff) {
+                notifyAlsDisplayLocked(0);
+                scheduleLidTimerLocked();
+            }
+        }
+        if (!firstOff) return;
         IOLog("sheng backlight: display off, panel dark\n");
-        if (IOTimerEventSource *timer = gLidTimer) timer->setTimeoutUS(1);
         return;
     }
-    __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
-    if (!__atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE)) return;
-    if (__atomic_exchange_n(&gWaking, 1u, __ATOMIC_ACQ_REL)) return;
-    bool counted = false;
-    gWakeFrames = shownFrames(counted);
-    gWakeAt = mach_absolute_time();
-    IOLog("sheng backlight: display on, panel waits for its frames\n");
-    if (IOTimerEventSource *timer = gWakeTimer) timer->setTimeoutMS(20);
-    else {__atomic_store_n(&gWaking, 0u, __ATOMIC_RELEASE); __atomic_store_n(&gDisplayOff, 0u, __ATOMIC_RELEASE);
-          if (IOTimerEventSource *lidTimer = gLidTimer) lidTimer->setTimeoutUS(1);}
+    // Fast-path when already on and not waiting/dark with no timer needed.
+    if (__builtin_expect(
+            __atomic_load_n(&gDisplayOn, __ATOMIC_ACQUIRE) != 0u &&
+            __atomic_load_n(&gDisplayOff, __ATOMIC_ACQUIRE) == 0u &&
+            __atomic_load_n(&gWaitingForFrame, __ATOMIC_ACQUIRE) == 0u, 1)) {
+        return;
+    }
+    bool armedNow = false;
+    {
+        BacklightStateGuard guard;
+        __atomic_store_n(&gDisplayOn, 1u, __ATOMIC_RELEASE);
+        if (backlightEligibleDarkLocked()) {
+            const uint32_t liveGen = currentWakeGen();
+            if (!__atomic_load_n(&gWaking, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&gArmedWakeGen, __ATOMIC_ACQUIRE) != liveGen) {
+                armWakeForGenLocked(liveGen);
+                armedNow = true;
+            }
+        }
+    }
+    if (armedNow) IOLog("sheng backlight: display on, panel waits for its frames\n");
 }
 
 // Called by BacklightProbe.cpp once this file's classes are registered (its static initializer runs between preModLoad and postModLoad).

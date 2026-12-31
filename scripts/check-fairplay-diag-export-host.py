@@ -140,7 +140,8 @@ int main(void) {
     assert(strstr(PE_builtin_boot_args, "Music") == NULL);
     assert(sizeof(PE_builtin_boot_args) < 1024);
 #else
-    assert(strstr(PE_builtin_boot_args, " disable-jobs=com.apple.cameracaptured,com.apple.ReportMemoryException ") != NULL);
+    assert(strstr(PE_builtin_boot_args, " disable-jobs=com.apple.ReportMemoryException ") != NULL);
+    assert(strstr(PE_builtin_boot_args, "cameracaptured") == NULL);
     assert(strstr(PE_builtin_boot_args, "vmm-hide") == NULL);
 #endif
     return 0;

@@ -68,7 +68,8 @@ require(undefined==set(bindings),'No unqualified original-family imports')
 asm=OUT/'original-bindings.S';asm.write_text(''.join(f'.globl {n}\n.set {n}, {v:#x}\n' for n,v in bindings.items()))
 sdk=run(['xcrun','--sdk','iphoneos','--show-sdk-path'],text=True).strip()
 run(['xcrun','clang','-target','arm64-apple-ios17.0','-isysroot',sdk,'-Werror','-c',asm,'-o',OUT/'original-bindings.o'])
-llvm=Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin'
+import shutil as _shutil
+llvm=next((Path(p).parent for p in [_shutil.which('llvm-objcopy') or '', '/opt/local/libexec/llvm-23/bin/llvm-objcopy', '/opt/homebrew/opt/llvm/bin/llvm-objcopy'] if p and Path(p).is_file()), None) or (Path(run(['brew','--prefix','llvm'],text=True).strip())/'bin')
 late=OUT/'NativeMobileDisplay.late.o'
 run([llvm/'llvm-objcopy','--remove-section=__DATA,__mod_init_func',
      '--globalize-symbol=__GLOBAL__sub_I_NativeMobileDisplay.cpp',obj,late])
