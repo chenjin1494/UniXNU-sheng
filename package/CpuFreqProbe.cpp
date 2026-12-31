@@ -43,6 +43,9 @@
 #include <IOKit/IOMemoryDescriptor.h>
 #include <pexpert/pexpert.h>
 #include <kern/thread.h>
+#ifdef KERNEL
+#include <kern/sched_prim.h>
+#endif
 #include <mach/mach_time.h>
 #include <string.h>
 #include "AppsSmmuLock.h"
@@ -312,6 +315,8 @@ unsigned gGoldShedMode = 1u;
 bool gD2ShedTurbo = false;
 uint32_t gAppliedRecMask = SHENG_CPU_MASK_ALL;
 volatile uint32_t gAppliedPsciParkedMask = 0u;
+volatile uint32_t gGovHidWake = 0u;
+volatile uint32_t gGovAllowHidWake = 0u;
 uint32_t gD1LmhCapKHz = 2323200u;
 int gMemThermalActive = 0;
 int32_t gBoostMaxMc = 95000, gBoostResumeMc = 90000;
@@ -826,6 +831,8 @@ sheng_cpufreq_policy currentPolicy(uint32_t thermalLevelOverride = UINT32_MAX) {
 }
 
 void quiesceForSleep() {
+    __atomic_store_n(&gGovAllowHidWake, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGovHidWake, 0u, __ATOMIC_RELEASE);
     if (!gMode || !gLock) return;
     IOLockLock(gLock);
     for (unsigned d = 0; d < 3; ++d) {
@@ -916,6 +923,24 @@ static inline bool sampleCpuActiveMach(int cpu, uint64_t *out) {
     return false;
 }
 
+static void governorSleepMs(unsigned ms) {
+#ifdef KERNEL
+    if (!ms) return;
+    if (__atomic_load_n(&gGovHidWake, __ATOMIC_ACQUIRE) != 0u) return;
+    uint64_t span = 0;
+    nanoseconds_to_absolutetime((uint64_t)ms * 1000000ull, &span);
+    const uint64_t deadline = mach_absolute_time() + span;
+    assert_wait_deadline((event_t)&gGovHidWake, THREAD_UNINT, deadline);
+    if (__atomic_load_n(&gGovHidWake, __ATOMIC_ACQUIRE) != 0u) {
+        clear_wait(current_thread(), THREAD_AWAKENED);
+        return;
+    }
+    (void)thread_block(THREAD_CONTINUE_NULL);
+#else
+    IOSleep(ms);
+#endif
+}
+
 void governorThread(void *, wait_result_t) {
     uint64_t lastIdle[kCpus] = {}, lastActive[kCpus] = {}, lastT = mach_absolute_time();
     for (unsigned c = 0; c < kCpus; ++c) {
@@ -994,6 +1019,8 @@ void governorThread(void *, wait_result_t) {
                 renderWorkloadSt = {};
                 gameKneeSt = {};
                 memBcmCapSt = {};
+                __atomic_store_n(&gGovAllowHidWake, 0u, __ATOMIC_RELEASE);
+                __atomic_store_n(&gGovHidWake, 0u, __ATOMIC_RELEASE);
                 wasSleeping = true;
             } else if (gMemBcm.ready && gMemBcm.inFlight) {
                 lockMemBcm();
@@ -1037,9 +1064,18 @@ void governorThread(void *, wait_result_t) {
             }
         }
         const sheng_cpufreq_policy prePolicy = currentPolicy();
+        const bool prePanelOff = readPanelOff() != 0;
+        const uint64_t preHidSpan = prePolicy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
+        const bool preBoost = prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && mach_absolute_time() < boostEnd;
+        // Arm immediate HID wake only while idle/outside an active boost on a live panel; during active boost,
+        // normal poll_active_ms windows renew boostEnd from hidActivity() without 120-240 Hz wakeup churn.
+        __atomic_store_n(&gGovAllowHidWake,
+                         (!preBoost && !prePanelOff && prePolicy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && preHidSpan != 0u)
+                             ? 1u : 0u,
+                         __ATOMIC_RELEASE);
         const uint16_t idleSleepMs = (!active && brightQuiet && prePolicy.poll_idle_ms < 32u)
             ? 32u : prePolicy.poll_idle_ms;
-        IOSleep(active ? prePolicy.poll_active_ms : idleSleepMs);
+        governorSleepMs(active ? prePolicy.poll_active_ms : idleSleepMs);
         const uint64_t t = mach_absolute_time(), dt = t - lastT;
         lastT = t;
         if (!dt) continue;
@@ -1049,8 +1085,9 @@ void governorThread(void *, wait_result_t) {
         const sheng_cpufreq_policy policy = currentPolicy(liveThermLevel);
         if (&sheng_sched_low_power)
             __atomic_store_n(&sheng_sched_low_power, policy.sched_low_power ? 1u : 0u, __ATOMIC_RELEASE);
+        const bool hidKicked = __atomic_exchange_n(&gGovHidWake, 0u, __ATOMIC_ACQ_REL) != 0u;
         const uint32_t nowHid = hidActivity();
-        if (nowHid != hidCount) {
+        if (nowHid != hidCount || hidKicked) {
             hidCount = nowHid;
             const uint64_t hidSpan = policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL ? boostAbs : gentleBoostAbs;
             if (policy.hid_boost_mode != SHENG_CPUFREQ_HID_NONE && hidSpan) {
@@ -1262,9 +1299,10 @@ void governorThread(void *, wait_result_t) {
                 }
                 // Desktop HID burst: lift A510 (independent VDD_APC0 rail) floor to ~75% effMax (~1.5 GHz)
                 // so synchronous XPC daemons (cfprefsd/lsd/tccd/runningboardd) do not stall ExtensionKit/UI clicks.
-                // Suppressed during active GPU render (gaming), LPM, panel-off, or thermal pressure.
+                // Gate on !renderFraming (sustained 3D gaming) rather than !hasGpuRender so normal desktop/App UI
+                // Metal commits do not suppress E-core HID boost; still suppressed under LPM, panel-off, or thermal pressure.
                 if (gD0HidBoost && boost && policy.hid_boost_mode == SHENG_CPUFREQ_HID_FULL &&
-                    !hasGpuRender && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
+                    !renderFraming && !panelOff && effPressure == 0u && powerMode == SHENG_PM_AUTO) {
                     while (want < effMax && (uint64_t)l.khz[want] * 100ull < (uint64_t)l.khz[effMax] * 75ull) ++want;
                 }
             }
@@ -1619,6 +1657,16 @@ extern "C" void sheng_cpufreq_poll(void) {
     IOLockUnlock(gLock);
 }
 
+extern "C" void sheng_cpufreq_note_hid_activity(void) {
+    if (!__atomic_load_n(&gGovAllowHidWake, __ATOMIC_ACQUIRE)) return;
+    if (&sheng_system_sleeping && __atomic_load_n(&sheng_system_sleeping, __ATOMIC_ACQUIRE)) return;
+    if (__atomic_exchange_n(&gGovHidWake, 1u, __ATOMIC_ACQ_REL) == 0u) {
+#ifdef KERNEL
+        thread_wakeup((event_t)&gGovHidWake);
+#endif
+    }
+}
+
 extern "C" void sheng_cpufreq_sleep_quiesce(void) {
     quiesceForSleep();
 }
@@ -1736,6 +1784,8 @@ extern "C" void sheng_cpufreq_probe(void) {
     gMemBcmLock = IOLockAlloc();
     __atomic_store_n(&gAppliedRecMask, SHENG_CPU_MASK_ALL, __ATOMIC_RELEASE);
     __atomic_store_n(&gAppliedPsciParkedMask, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGovHidWake, 0u, __ATOMIC_RELEASE);
+    __atomic_store_n(&gGovAllowHidWake, 0u, __ATOMIC_RELEASE);
     for (unsigned d = 0; d < SHENG_CPUFREQ_LUT_DOMAINS; ++d)
         gRawLutSnapshot.domain[d].duplicate_frequency_index = SHENG_CPUFREQ_LUT_NO_DUPLICATE_INDEX;
     native_cpufreq_stage = 1;

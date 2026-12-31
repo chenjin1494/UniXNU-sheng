@@ -240,6 +240,87 @@ void testBrightSaveDesktopFloor() {
     sheng_gpu_dcvs_apply_bright_save(&offCfg, SHENG_GPU_PM_AUTO, false, false, false);
     CHECK(offCfg.floor == 3);
 }
+
+void testEarlyWakeAndDesktopGlideAndAntiSawtooth() {
+    const auto base = sheng_gpu_dcvs_make_config(1, 4, 250, true, 95, 5);
+    auto desktopCfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, false);
+
+    // 1. sheng_gpu_dcvs_can_early_wake(): true on bright awake desktop below 90 C; false when panel off, cooling, warm, or LPM.
+    CHECK(sheng_gpu_dcvs_can_early_wake(&desktopCfg, false, false, 65000));
+    CHECK(sheng_gpu_dcvs_can_early_wake(&desktopCfg, false, false, SHENG_GPU_THERMAL_NONE));
+    CHECK(!sheng_gpu_dcvs_can_early_wake(&desktopCfg, true, false, 65000));
+    CHECK(!sheng_gpu_dcvs_can_early_wake(&desktopCfg, false, true, 65000));
+    CHECK(!sheng_gpu_dcvs_can_early_wake(&desktopCfg, false, false, 90000)); // >= resume_mc (90 C)
+    auto lpmCfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_LOW_POWER, false, 0, false);
+    CHECK(!sheng_gpu_dcvs_can_early_wake(&lpmCfg, false, false, 65000));
+    auto gameCfg = sheng_gpu_dcvs_effective_config_ex(&base, SHENG_GPU_PM_AUTO, false, 0, true);
+    CHECK(sheng_gpu_dcvs_can_early_wake(&gameCfg, false, false, 65000)); // allow_boost still true for HID wake
+
+    // 2. sheng_gpu_dcvs_desktop_glide_active(): holds wake boost during post-touch inertial scroll while frames remain active,
+    //    drops immediately when frames stop, after glide_cap_ns, during gaming, or in LPM / disabled (=0).
+    const uint64_t capNs = 900000000ull;
+    CHECK(sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, true, false, 450000000ull, capNs));
+    CHECK(sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, true, false, 900000000ull, capNs));
+    CHECK(!sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, true, false, 900000001ull, capNs));
+    CHECK(!sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, false, false, 400000000ull, capNs)); // frames stopped -> drop to idle!
+    CHECK(!sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, true, true, 100000000ull, capNs));   // touch_active already holds L8
+    CHECK(!sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, true, true, false, 400000000ull, capNs));   // active_gpu_render excluded
+    CHECK(!sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, true, false, 400000000ull, 0ull));   // rollback =0
+    CHECK(!sheng_gpu_dcvs_desktop_glide_active(&lpmCfg, false, true, false, 400000000ull, capNs));      // LPM excluded
+
+    // Verify glide feeding wake_active holds >= L7 (615 MHz) during inertial scroll, and drops to L1 once idle.
+    ShengGpuDcvsState st = {};
+    auto in = baseInput(4);
+    in.sum_busy = 800000ull; // 5% busy light inertial scroll
+    in.need_mhz = 50ull;
+    in.peak_mhz = 50ull;
+    in.wake_active = sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, true, false, 500000000ull, capNs);
+    auto d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+    CHECK(in.wake_active && d.want >= 7u && d.reason == 6u);
+    // Once frames stop (active=false, span_active=0, quiet_ns >= 250ms), drops cleanly to floor L1 (220 MHz).
+    in.active = false;
+    in.busy_active = false;
+    in.span_active = 0;
+    in.sum_busy = 0;
+    in.quiet_ns = 250000000ull;
+    in.wake_active = sheng_gpu_dcvs_desktop_glide_active(&desktopCfg, false, false, false, 600000000ull, capNs);
+    d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+    CHECK(!in.wake_active && d.want == 1u && d.rested);
+
+    // 3. Anti-sawtooth display-bound hold: when span_active != 0 and a display wait is fresh (<= 250 ms)
+    //    on an inter-frame quiet sample (!active), suppress premature step-down (st->down stays 0),
+    //    while still respecting expiry (> 250 ms) and GPU thermal caps (>= 91 C / >= 95 C).
+    st = {};
+    in = baseInput(8);
+    in.active = false;       // brief inter-frame sample within span_active
+    in.busy_active = false;
+    in.span_active = 1;
+    in.sum_busy = 0;
+    in.peak_mhz = 50ull;
+    in.disp_age_ns = 100000000ull; // 100 ms <= 250 ms display_bound_ns
+    for (unsigned i = 0; i < 10; ++i) {
+        d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+        CHECK(d.want == 8u && st.down == 0u);
+    }
+    // Thermal cap still overrides anti-sawtooth hold unconditionally.
+    in.gpu_mc = 92000;
+    d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+    CHECK(d.want == 6u && d.warm_capped);
+    in.gpu_mc = 95000;
+    d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+    CHECK(d.want == 1u && d.cooling_sample && st.cooling);
+
+    // Once display wait expires (> 250 ms) at nominal temp, step-down resumes normally after 4 windows.
+    st = {};
+    in.gpu_mc = 65000;
+    in.disp_age_ns = 300000000ull;
+    for (unsigned i = 0; i < 3; ++i) {
+        d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+        CHECK(d.want == 8u);
+    }
+    d = sheng_gpu_dcvs_decide(&desktopCfg, &in, &st);
+    CHECK(d.want == 7u && d.reason == 3u);
+}
 } // namespace
 
 int main() {
@@ -249,6 +330,7 @@ int main() {
     testActiveFloorAndAntiSawtoothHysteresis();
     testThermalHeadroomAndCoolingHysteresis();
     testBrightSaveDesktopFloor();
+    testEarlyWakeAndDesktopGlideAndAntiSawtooth();
     if (gFails) {
         std::fprintf(stderr, "gpu_dcvs_policy_host: %d failures\n", gFails);
         return 1;

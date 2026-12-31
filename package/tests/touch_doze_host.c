@@ -83,6 +83,22 @@ static void wraparound(void)
     CHECK(touch_doze_wake(&state, base + 21, 10, false) == TouchDozeWake);
 }
 
+static void active_sync_after_doze(void)
+{
+    CHECK(TOUCH_DOZE_DEFAULT_MS == 8000u);
+    /* Waking from doze (applied_response == 0) with an active contact must trigger syncModes(). */
+    CHECK(touch_doze_needs_active_sync(false, 0, true));
+    /* Initial unknown state (-1) with active contact also syncs. */
+    CHECK(touch_doze_needs_active_sync(false, -1, true));
+    /* Already in active high-response mode (1): no redundant SPI sync on hot path. */
+    CHECK(!touch_doze_needs_active_sync(false, 1, true));
+    /* Idle frame (want_active == false) does not force active mode. */
+    CHECK(!touch_doze_needs_active_sync(false, 0, false));
+    /* Resting (panel off or lid closed) never forces active high-response mode. */
+    CHECK(!touch_doze_needs_active_sync(true, 0, true));
+    CHECK(!touch_doze_needs_active_sync(true, -1, true));
+}
+
 int main(void)
 {
     success_and_wake();
@@ -90,6 +106,7 @@ int main(void)
     sustained_failure();
     resets();
     wraparound();
+    active_sync_after_doze();
     printf("checks %u\n", checks);
     return 0;
 }

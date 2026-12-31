@@ -291,6 +291,41 @@ static inline bool sheng_gpu_dcvs_eligible(const ShengGpuDcvsConfig *cfg, bool c
     return cfg->display_wake && !cooling && (gpu_mc == SHENG_GPU_THERMAL_NONE || gpu_mc < resume_mc) && cur < top;
 }
 
+/* True when the DCVS governor should sleep in an interruptible wait (rather than an
+ * uninterruptible IOSleep) so touch/HID events, first-frame GPU submits after idle,
+ * or display fence waits can wake it immediately with zero idle polling overhead. */
+static inline bool sheng_gpu_dcvs_can_early_wake(
+    const ShengGpuDcvsConfig *cfg,
+    bool panel_off,
+    bool cooling,
+    int32_t gpu_mc)
+{
+    if (!cfg || panel_off || cooling) return false;
+    const int32_t resume_mc = cfg->max_mc - cfg->hyst_mc;
+    if (gpu_mc != SHENG_GPU_THERMAL_NONE && gpu_mc >= resume_mc) return false;
+    return cfg->display_wake || cfg->allow_boost;
+}
+
+/* Desktop deceleration-scroll / post-touch animation glide hold:
+ * After finger lift (touch_active expires at gpu-dcvs-boost-ms=300 ms), iPadOS 120 Hz
+ * inertial scrolling and Control Center / multitasking transitions still render frames
+ * for ~600-900 ms at low average GPU busy (5-12%). While the desktop compositor keeps
+ * submitting active frames within glide_cap_ns of the last touch, hold the wake boost
+ * floor (L7 615 MHz) instead of dropping to L4/L1 mid-scroll; drops immediately once
+ * frames stop so idle screens still rest cleanly at L1 (220 MHz). */
+static inline bool sheng_gpu_dcvs_desktop_glide_active(
+    const ShengGpuDcvsConfig *cfg,
+    bool active_gpu_render,
+    bool active,
+    bool touch_active,
+    uint64_t since_touch_ns,
+    uint64_t glide_cap_ns)
+{
+    if (!cfg || active_gpu_render || !active || touch_active || glide_cap_ns == 0ull) return false;
+    if (!cfg->allow_boost || !cfg->display_wake) return false;
+    return since_touch_ns <= glide_cap_ns;
+}
+
 static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
     const ShengGpuDcvsConfig *cfg,
     const ShengGpuDcvsInput *in,
@@ -316,7 +351,11 @@ static inline ShengGpuDcvsDecision sheng_gpu_dcvs_decide(
             out.want = min_active;
             out.reason = 7u;
         } else if (in->cur > min_active && in->peak_mhz * 10ull <= (uint64_t)sheng_gpu_mhz[in->cur - 1u] * 8ull) {
-            if (++st->down >= 4u + in->hold) {
+            if (cfg->display_wake && in->disp_age_ns <= cfg->display_bound_ns) {
+                /* Recent display fence wait on an active desktop stream: suppress premature
+                 * step-down while frames remain active so heavy blur/scroll bursts don't sawtooth. */
+                st->down = 0u;
+            } else if (++st->down >= 4u + in->hold) {
                 out.want = in->cur - 1u;
                 out.reason = 3u;
             }

@@ -253,6 +253,145 @@ int main() {
                     str(oob_cpp), '-o', str(oob_exe)], check=True)
     print(subprocess.run([str(oob_exe)], check=True, capture_output=True, text=True).stdout.strip())
 
+# Exercise the real production GPU DCVS wake functions (sheng_gpu_note_display_wait, sheng_gpu_note_hid_activity,
+# dcvsNoteIdleSubmitWake, waitForGpuDemand) under ASan/UBSan.
+with tempfile.TemporaryDirectory() as tmp:
+    t = Path(tmp)
+    dcvs_wake_inc = '\n\n'.join([
+        extract_fn(probe, 'void dcvsNoteIdleSubmitWake()'),
+        extract_fn(probe, 'extern "C" void sheng_gpu_note_display_wait(void)'),
+        extract_fn(probe, 'extern "C" void sheng_gpu_note_hid_activity(void)'),
+        extract_fn(probe, 'bool waitForGpuDemand('),
+    ])
+    (t / 'dcvs_wake_prod.inc').write_text(dcvs_wake_inc + '\n')
+    wake_cpp = t / 'dcvs_wake_host.cpp'
+    wake_cpp.write_text(r'''#include <cassert>
+#include <cstdint>
+#include <cstdio>
+
+namespace {
+using event_t = void *;
+using thread_t = void *;
+constexpr int THREAD_WAITING = 0;
+constexpr int THREAD_AWAKENED = 1;
+constexpr int THREAD_TIMED_OUT = 2;
+constexpr int THREAD_UNINT = 0;
+constexpr uint32_t kMillisecondScale = 1000000u;
+constexpr void *THREAD_CONTINUE_NULL = nullptr;
+
+constexpr uint32_t kDcvsWakeDisp = 1u << 0;
+constexpr uint32_t kDcvsWakeHid = 1u << 1;
+constexpr uint32_t kDcvsWakeSubmit = 1u << 2;
+
+volatile uint32_t gDcvsArmed = 0;
+volatile uint32_t gDcvsDispWakeArmed = 0;
+volatile uint32_t gDcvsHidWakeArmed = 0;
+volatile uint32_t gDcvsIdleSubmitArmed = 0;
+volatile uint32_t gDcvsPendingWakeMask = 0;
+uint64_t gDcvsLastDisplayWait = 0, gDcvsPendingDisplayWait = 0;
+bool gDcvsDisplayWake = true;
+volatile uint32_t native_gpu_dcvs_extra[6] = {};
+
+uint64_t gNowNs = 10000000ull;
+unsigned gIoSleeps = 0, gWakeups = 0, gClearWaits = 0, gBlocks = 0, gMinGuardWaits = 0;
+void (*gOnBlockHook)() = nullptr;
+int gBlockReturn = THREAD_AWAKENED;
+
+uint64_t mach_absolute_time() { return gNowNs; }
+void nanoseconds_to_absolutetime(uint64_t ns, uint64_t *out) { *out = ns; }
+void clock_interval_to_deadline(unsigned ms, uint32_t scale, uint64_t *out) { *out = gNowNs + uint64_t(ms) * scale; }
+thread_t current_thread() { return nullptr; }
+void IOSleep(unsigned ms) { ++gIoSleeps; gNowNs += uint64_t(ms) * 1000000ull; }
+void thread_wakeup(event_t) { ++gWakeups; }
+void clear_wait(thread_t, int) { ++gClearWaits; }
+int assert_wait_deadline(event_t ev, int, uint64_t) {
+    if (ev == event_t(&gDcvsPendingDisplayWait)) ++gMinGuardWaits;
+    return THREAD_WAITING;
+}
+int thread_block(void *) {
+    ++gBlocks;
+    if (gOnBlockHook) {
+        auto h = gOnBlockHook;
+        gOnBlockHook = nullptr;
+        h();
+    }
+    return gBlockReturn;
+}
+
+#include "dcvs_wake_prod.inc"
+} // namespace
+
+int main() {
+    auto reset = [&] {
+        gDcvsArmed = gDcvsDispWakeArmed = gDcvsHidWakeArmed = gDcvsIdleSubmitArmed = 0;
+        gDcvsPendingWakeMask = 0;
+        gDcvsLastDisplayWait = gDcvsPendingDisplayWait = 0;
+        gDcvsDisplayWake = true;
+        for (unsigned i = 0; i < 6; ++i) native_gpu_dcvs_extra[i] = 0;
+        gNowNs = 10000000ull;
+        gIoSleeps = gWakeups = gClearWaits = gBlocks = gMinGuardWaits = 0;
+        gOnBlockHook = nullptr;
+        gBlockReturn = THREAD_AWAKENED;
+    };
+
+    // 1. HID wake interrupts 100 ms idle sleep immediately with 0 ms extra XO wait.
+    reset();
+    uint64_t lastT = gNowNs;
+    gOnBlockHook = [] { gNowNs += 500000ull; sheng_gpu_note_hid_activity(); };
+    uint32_t mask = 0;
+    assert(waitForGpuDemand(true, true, true, true, 100, lastT, &mask));
+    assert((mask & kDcvsWakeHid) != 0u && gWakeups == 1u && gMinGuardWaits == 0u && gIoSleeps == 0u);
+
+    // 2. First GPU submit after idle interrupts 100 ms sleep immediately with 0 ms extra XO wait.
+    reset();
+    lastT = gNowNs;
+    gOnBlockHook = [] { gNowNs += 300000ull; dcvsNoteIdleSubmitWake(); };
+    assert(waitForGpuDemand(true, false, false, true, 100, lastT, &mask));
+    assert((mask & kDcvsWakeSubmit) != 0u && gWakeups == 1u && gMinGuardWaits == 0u);
+
+    // 3. When armHidWake==false and armSubmitWake==false (busy at top OPP), HID/submit do NOT spuriously wake.
+    reset();
+    lastT = gNowNs;
+    gBlockReturn = THREAD_TIMED_OUT;
+    gOnBlockHook = [] {
+        sheng_gpu_note_hid_activity();
+        dcvsNoteIdleSubmitWake();
+        gNowNs += 16000000ull;
+    };
+    assert(!waitForGpuDemand(true, true, false, false, 16, lastT, &mask));
+    assert(gWakeups == 0u);
+
+    // 4. Pure display-wait wake preserves the >= 2 ms XO integration guard and increments extra[1].
+    reset();
+    lastT = gNowNs;
+    gOnBlockHook = [] { gNowNs += 500000ull; sheng_gpu_note_display_wait(); };
+    assert(waitForGpuDemand(true, true, false, false, 16, lastT, &mask));
+    assert((mask & kDcvsWakeDisp) != 0u && gWakeups == 1u && gMinGuardWaits == 1u && native_gpu_dcvs_extra[1] == 1u);
+
+    // 5. Race safety: HID arriving before waitForGpuDemand arms is caught via clear_wait (zero lost wakeup).
+    reset();
+    lastT = gNowNs;
+    sheng_gpu_note_hid_activity();
+    assert(gWakeups == 0u); // not armed yet
+    gNowNs += 100000ull;
+    assert(waitForGpuDemand(true, false, true, false, 100, lastT, &mask));
+    assert((mask & kDcvsWakeHid) != 0u && gClearWaits == 1u && gBlocks == 0u && gMinGuardWaits == 0u);
+
+    // 6. canWake==false (panel off / LPM / cooling) falls back to IOSleep and never arms wakeups.
+    reset();
+    lastT = gNowNs;
+    assert(!waitForGpuDemand(false, true, true, true, 100, lastT, &mask));
+    assert(gIoSleeps == 1u && gBlocks == 0u && gDcvsArmed == 0u);
+
+    std::printf("PASS: GpuPowerProbe production DCVS wake (HID/submit 0ms, display 2ms guard, anti-spurious, lost-wake race)\n");
+    return 0;
+}
+''')
+    wake_exe = t / 'dcvs_wake_host'
+    subprocess.run(['clang++', '-std=c++17', '-Wall', '-Wextra', '-Werror', '-O1', '-g',
+                    '-fsanitize=address,undefined', str(wake_cpp), '-I', str(t), '-o', str(wake_exe)], check=True)
+    print(subprocess.run([str(wake_exe)], check=True, capture_output=True, text=True).stdout.strip())
+
 # Verify GpuPowerProbe.cpp exports sleep quiesce, gates heartbeat MMIO during sleep, computes runtime DCVS config,
 # and wires SM8550 GPU LLCC + DCVS CPUSS cap rollback + IFPC/GMU safety guards in __DATA_CONST,__const.
 required = [
@@ -276,6 +415,12 @@ required = [
     'extern volatile int32_t native_keyboard_hid_stats[6] __attribute__((weak_import));',
     'bool sheng_sched_has_active_gpu_render(void) __attribute__((weak_import));',
     'static const char kArgHidBoost[] GP_RO_CONST = "gpu-dcvs-hid-boost";',
+    'const bool hidBoost = bootArg(kArgHidBoost, 1) != 0;',
+    'static const char kArgGlideMs[] GP_RO_CONST = "gpu-dcvs-glide-ms";',
+    'extern "C" void sheng_gpu_note_hid_activity(void)',
+    'void dcvsNoteIdleSubmitWake()',
+    'sheng_gpu_dcvs_can_early_wake(',
+    'sheng_gpu_dcvs_desktop_glide_active(',
     'native_hid_input_events[4] + native_hid_input_events[5]',
     'static_cast<uint32_t>(native_keyboard_hid_stats[1])',
     'volatile uint32_t sheng_gpu_busy_pm;',

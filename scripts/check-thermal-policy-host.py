@@ -107,6 +107,34 @@ static bool ep_bg_keep_active_model(int mode, bool has_gpu_render, int prime_cpu
     return rec_cpus > 0 && rec_cpus <= 4 && (p_rec_mask & (1ULL << 6)) == 0;
 }
 
+enum {
+    TG_FLAG_EFFICIENT   = 0x1u,
+    TG_FLAG_CRITICAL    = 0x4u,
+    TG_FLAG_BEST_EFFORT = 0x8u,
+    TG_FLAG_UI_APP      = 0x100u,
+    PRI_UTILITY         = 20,
+    PRI_DEFAULT         = 31,
+    PRI_USER_INITIATED  = 37,
+    PRI_FOREGROUND      = 47,
+};
+
+static uint32_t prime_role_model(bool is_gpu_render, uint32_t tg_flags, int base_pri, int sched_pri, int prime_idle_fg) {
+    if (is_gpu_render) return 3u;
+    if ((tg_flags & TG_FLAG_CRITICAL) != 0u) return 2u;
+    if (prime_idle_fg &&
+        (tg_flags & TG_FLAG_UI_APP) != 0u &&
+        (tg_flags & (TG_FLAG_EFFICIENT | TG_FLAG_BEST_EFFORT)) == 0u &&
+        base_pri >= PRI_DEFAULT) {
+        return 1u;
+    }
+    if (prime_idle_fg) {
+        if (base_pri >= PRI_USER_INITIATED || sched_pri >= PRI_FOREGROUND) return 1u;
+    } else if (sched_pri >= PRI_FOREGROUND) {
+        return 1u;
+    }
+    return 0u;
+}
+
 static _Atomic bool g_stop = false;
 static void *reader_fn(void *arg) {
     (void)arg;
@@ -146,6 +174,22 @@ int main(void) {
     assert(ep_bg_keep_active_model(1, true, 7, 0, p_shed1));
     assert(ep_bg_keep_active_model(1, true, 7, 0, p_shed2));
     assert(ep_bg_keep_active_model(2, true, 7, 0, p_all));
+
+    /* Prime role classification: focal UI app (THREAD_GROUP_FLAGS_UI_APP) at BASEPRI_DEFAULT (31)
+     * gets role 1 when edge-prime-idle-fg=1, while utility/efficient/background/daemon threads stay role 0. */
+    assert(prime_role_model(true, 0u, PRI_DEFAULT, PRI_DEFAULT, 1) == 3u);
+    assert(prime_role_model(false, TG_FLAG_CRITICAL, PRI_DEFAULT, PRI_DEFAULT, 1) == 2u);
+    assert(prime_role_model(false, TG_FLAG_UI_APP, PRI_DEFAULT, PRI_DEFAULT, 1) == 1u);
+    assert(prime_role_model(false, TG_FLAG_UI_APP, PRI_DEFAULT, 25, 1) == 1u); /* decayed sched_pri, base_pri=31 */
+    assert(prime_role_model(false, TG_FLAG_UI_APP, PRI_UTILITY, PRI_UTILITY, 1) == 0u);
+    assert(prime_role_model(false, TG_FLAG_UI_APP | TG_FLAG_EFFICIENT, PRI_DEFAULT, PRI_DEFAULT, 1) == 0u);
+    assert(prime_role_model(false, TG_FLAG_UI_APP | TG_FLAG_BEST_EFFORT, PRI_DEFAULT, PRI_DEFAULT, 1) == 0u);
+    assert(prime_role_model(false, 0u, PRI_DEFAULT, PRI_DEFAULT, 1) == 0u); /* background daemon stays role 0 */
+    assert(prime_role_model(false, 0u, PRI_USER_INITIATED, 30, 1) == 1u);
+    assert(prime_role_model(false, 0u, PRI_DEFAULT, PRI_FOREGROUND, 1) == 1u);
+    /* Rollback edge-prime-idle-fg=0: focal UI_APP at pri 31 returns to role 0. */
+    assert(prime_role_model(false, TG_FLAG_UI_APP, PRI_DEFAULT, PRI_DEFAULT, 0) == 0u);
+    assert(prime_role_model(false, TG_FLAG_UI_APP, PRI_DEFAULT, PRI_FOREGROUND, 0) == 1u);
 
     /* Concurrent reader/writer stress under ASan/UBSan. */
     pthread_t readers[3];

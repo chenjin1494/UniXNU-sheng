@@ -203,6 +203,13 @@ revision = "boot-12gb-multitask.img (12f87b03ea0527d9fcab963a7ea7d586dae5fbe2f8a
 command = "Flashed boot-12gb-multitask.img to boot_b (current-slot=b) and verified iPadOS 27.3.1 Settings -> Multitasking & Gestures + live window resize via HD KVM"
 result = "Live-verified on sheng: Settings -> Multitasking & Gestures unlocked all three modes (Full Screen Apps / Windowed Apps / Stage Manager), menu bar/Dock toggles, four/five-finger gestures, and Auto PiP even with kern.hv_vmm_present=0 outside vmm-hide. Switching to Windowed Apps wrote SBMedusaMultitaskingEnabled=True, displayed the bottom-right resize arc, and dragging inward cleanly resized Settings into a floating rounded window with red/yellow/green traffic-light controls and bottom Dock; dual-camera UVC (ports=2 devs=2 ifaces=4 pipes=4) had zero regression."
 
+[[area.evidence]]
+kind = "device"
+reference = "TRACKING.md#FIX-54"
+revision = "boot-12gb-newtriad.img (c62194d17e4002317ae74d739e6bb1625768d34ab2170b7cc7a76c51f3ae3064)"
+command = "Flashed boot-12gb-newtriad.img to boot_b (current-slot=b) after clearing stale unixnu-auth debug configs and old adi/ state; verified live IOReg triad, AKS keybag, Wi-Fi keychain preservation, fresh Anisette provisioning, and GSA auth trace"
+result = "Live-verified on sheng: package/KeyStoreProbe.cpp (/chosen/aks-seed priority) + board.toml (aks-seed=1) preserved existing Data-volume keychains and saved Wi-Fi credentials across private --unique-chip-id rotation (kern.unixnu_aks_diag: enabled=1 stage=3 opens=140 refused_opens=0 calls=1779 acm: stage=3; Wi-Fi auto-associated on new derived MAC). Live IOReg confirmed rotated unique-chip-id, IOPlatformSerialNumber, mlb-serial-number, IOPlatformUUID, and aks-seed=1; unixnu-anisetted provisioned fresh adi/{state.json,profile.bin,store_profile.bin}; latest tracev3 showed zero residual mas-ua/19836/8099/m-allowed=0 traffic and clean GSA auth (loopback[P] ok, AIAS done=200 err=none/0)."
+
 [[area]]
 id = "firmware"
 status = "implemented"
@@ -345,6 +352,13 @@ reference = "patches/xnu-12377/sheng-prime-idle-fg.patch"
 revision = "bbd328ef739162f2b3d516843d2ab127cdb442c994f951b3cc3f675322edef9e"
 command = "fastboot flash boot_b boot-12gb-bbd328ef.img && Chrome UniXNU-Bench v2.3 + sysctl kern.unixnu_cpufreq + thrpri"
 result = "FIX-42 (edge-prime-idle-fg=1, rollback 0): classified base_pri >= BASEPRI_USER_INITIATED as role >= 1, reserved Prime X3 only while running role >= 3 or DISPATCHING, and enabled idle-X3 pull for role >= 1 when !low_power. Live bench showed cpu7 reaching 886/958‰ at vote=3187.2 MHz boost_active=1 (t=6/9s). thrpri measured WebKit.WebContent main thread t3 (user=108.85s) at curpri=31 pri=31 (BASEPRI_DEFAULT) while JIT/Workers ran at 37; Single stayed 2,464/2,449 (optional future work)."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/CpuFreqProbe.cpp + patches/xnu-12377/sheng-prime-idle-fg.patch + package/BootWatchdogPolicy.c (FIX-55)"
+revision = "0110f7e70cfec453e323d00c85bf37e87d23661b09c6167cffcdb1f3eb3c1f94"
+command = "check-cpufreq-snapshot-host.py && check-thermal-policy-host.py && check-boot-watchdog-policy.py && fastboot flash boot_b boot-12gb-smooth.img && cpu_top + 5-scenario live benchmark"
+result = "FIX-55 verified live on slot_b (boot-12gb-smooth.img 0110f7e7..., 92033024 B, kernel.macho 850a5dea..., payload.img 5bb8d5ca...): 1) CpuFreqProbe.cpp switched to interruptible assert_wait_deadline with idle-only gGovAllowHidWake gating (zero 120-240 Hz drag/LPM wakeup churn) and gated gD0HidBoost on !renderFraming; 2) sheng-prime-idle-fg.patch classified focal THREAD_GROUP_FLAGS_UI_APP (base_pri >= 31, non-EFFICIENT|BEST_EFFORT) as role 1 (cpu7 reached 33.9% on Settings launch and 50.8% during Settings inertial scroll vs 0..2.8% baseline; Home swipe edge_ibe_E dropped +770 -> +216, -72%); 3) BootWatchdogPolicy.c trimmed 18 verified 24C101 hardware-absent/telemetry daemons while preserving com.apple.aonsensed (initial trial caught 3,788/file com.apple.aonsensed.xpc spin from routined/wifid/nearbyd at 422.5% CPU; keeping aonsensed dropped steady idle total_cpu to 12.6% with procs 393 -> 286, launchd 1.56%, 47..52 C)."
 [[area]]
 id = "memory"
 status = "implemented"
@@ -797,6 +811,13 @@ kind = "device"
 reference = "drivers/GopFramebuffer/NativeLegacyDisplay.cpp"
 command = "python3 drivers/GopFramebuffer/Test/check-multilayer.py && python3 drivers/GopFramebuffer/Test/check-pm-standby.py && fastboot flash boot_b boot-12gb-b8457484.img && lock/wake matrix + tracev3"
 result = "FIX-44 verified live on iPadOS 27.3.1 (24C101, slot_b, boot-12gb-b8457484.img b845748475667f2d965fc65a18fc1a78bb49ff40915a51e1c41928f2464ec544, 91910144 B, kernel.macho 82a526b4fec7a3ca7c1e7677e59b37a3f44dc054b34c827014f2f6737f2c8052, boot.json kernel_sha256 9eb5c060..., payload.img 45aafbc7... 184549376 B, rollback/diag boot-12gb-f0657c57.img): diagnostic build f0657c57 with read-only native_legacy_swap_dbg[16] proved every second black blank (vupd=0x80000007, bg=0xff000000) hit !displayMmioReady() (kskip=0x10, flg=0x12, to=2) without checking !directBoot, stranding in head for SwapWait's 5.00 s timeout. Guarding kickOnceMultiLayer() with if (!directBoot) retires redundant black blanks immediately without touching DPU MMIO while keeping !directBoot deferral (check-multilayer.py case 6d iPadOS+macOS and check-pm-standby.py PASS). Live results: cold-boot SSH 20.5 s; 8/8 lock/wake matrix PASS (0.5/1.0/2.0/3.0 s delays @ 120 ms and 1.0 s delay @ 20/40/60/150 ms all woke on 1st press); final validated=1423 flips=1403 latches=1403 blank=20 retires=1423, vb=20 vwb=20 kblk=20 to=0 kskip=0x0 rfail=0 flg=0x0, bl_en off=20 on=20 mask=0x3; tracev3 (07:50:09..07:53:07) shows 0 IOMobileFramebufferSwapWait 5.00 s stalls, on->off 9.0..22.0 ms (avg 16.8 ms, n=9) vs ~5.02 s before, off->on 51.0..343.0 ms (avg 237.9 ms)."
+
+[[area.evidence]]
+kind = "device"
+reference = "drivers/GopFramebuffer/NativeLegacyDisplay.cpp (FIX-55)"
+revision = "0110f7e70cfec453e323d00c85bf37e87d23661b09c6167cffcdb1f3eb3c1f94"
+command = "python3 drivers/GopFramebuffer/Test/check-multilayer.py && python3 drivers/GopFramebuffer/Test/check-pm-standby.py && fastboot flash boot_b boot-12gb-smooth.img && 5-scenario live benchmark + FIX-44 wake check"
+result = "FIX-55 verified live on slot_b (boot-12gb-smooth.img 0110f7e7...): added 3-stage MultiLayerState::StagedSwap direct-scanout pipeline overlapping frame N+1 triple-buffered SMMU map + GPU fence with frame N VBlank latch (never pre-staging blank swaps, gop-direct-pipeline=0 rollback, check-multilayer.py case 7j iOS+macOS & check-pm-standby.py 22/22 PASS). Live results vs baseline: pure Control Center 2x blur waits>=8ms dropped 4.50% (+27/606) -> 0.67% (+4/595, -85.1%), avg held 1995 -> 1586 us (-20.5%), in_flight=+2; Home 4x swipes waits>=8ms=0.00%, in_flight=0, avg held 3694 -> 3192 us; Settings 3x inertial scroll waits>=8ms=0.00%, in_flight=0, avg held=1054 us; FIX-44 1.0 s lock/wake PASS (to=0, rfail=0, kskip=0x0, mapfail=0, dpu_err=0, uerr=0); HD KVM captures verified crisp Home, Control Center, Settings (Medusa resize handle intact), and post-wake frames."
 [[area]]
 id = "input"
 status = "implemented"
@@ -974,6 +995,13 @@ kind = "device"
 reference = "drivers/NativeTouchID"
 command = "fastboot flash boot_b boot-12gb-authdiag13.img (554eeb05) && Settings -> Touch ID & Passcode + sysctl kern.unixnu_fingerprint kern.unixnu_aks_diag kern.unixnu_disp_diag"
 result = "Live-verified merged upstream + AppleKeyStoreState@ed31255 + NativeTouchID iPadOS 27 port (boot-12gb-authdiag13.img 554eeb05, kernel.macho a7267377, payload.img d8e52186, SSH_OK at 38s): biometrickitd (PID 106, 199472 B) runs cleanly with /private/var/db/sheng-touchid/{catacomb,protected_config.plist}; Settings -> Touch ID & Passcode loads completely over XPC with zero crashes; kern.unixnu_fingerprint stage=4 powered=1 err=0 qsee=7 ta=0x4; kern.unixnu_aks_diag enabled=1 stage=3 calls=2599; DPU9 direct scanout flips=399 mapfail=0 copied=0 uerr=0. Physical finger enrollment and lock-screen unlock await manual touch test."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/TouchDoze.h + package/TouchProbe.cpp (FIX-55)"
+revision = "0110f7e70cfec453e323d00c85bf37e87d23661b09c6167cffcdb1f3eb3c1f94"
+command = "python3 scripts/check-touch-doze-host.py && check-touch-wake-host.py && check-touch-lid-host.py && fastboot flash boot_b boot-12gb-smooth.img && sysctl kern.unixnu_touch_diag"
+result = "FIX-55 verified live on slot_b (boot-12gb-smooth.img 0110f7e7...): added touch_doze_needs_active_sync() so waking from doze restores NT36532E high-response active scan (0x01=1, 0x0f=1) after publish() with zero first-frame SPI delay, widened TOUCH_DOZE_DEFAULT_MS 3000 -> 8000 ms, removed duplicate bad-frame guard, and wired weak non-blocking sheng_cpufreq_note_hid_activity()/sheng_gpu_note_hid_activity() hooks on contact publish. Host check-touch-doze-host.py (1256 checks) PASS; live touch_diag confirmed immediate type=4 active scan recovery during scrolls and post-wake (type4=+75) with zero bus/ref errors."
 
 [[area]]
 id = "keyboard"
@@ -1438,6 +1466,13 @@ reference = "drivers/NativeMetal (FIX-41)"
 revision = "bbd328ef739162f2b3d516843d2ab127cdb442c994f951b3cc3f675322edef9e"
 command = "run_cpp_tests.py && build-native-metal-plugin.py --target ios27 --pagesize 16384 && fastboot flash boot_b boot-12gb-bbd328ef.img && Chrome UniXNU-Bench v2.3 (cold + warm)"
 result = "FIX-41 verified live (NativeAdrenoMetal 15996336 B, sha256=29c2fc8f..., CDHash=8bf3ef9e..., PAC 612 blr/55 br/51 jt): removed access(parentPath) short-circuit in nm_v2_probe_writable_dir() (keeps attributes:nil, zero chmod()) and added air-to-nir v40 NM_AIR_REFL_CS_PURE_GLOBAL_ID (1u<<29) safe 64x1x1->128x1x1 compute coalescing (rollback NM_V2_DISABLE_CS_TPG_COALESCE=1). Uninjected cold-cache Chrome run: Metal 36/36 in 227ms (vs prior cold 60,137ms), Overall 8,988 (vs 8,459/8,766), GPU 41,220 (vs 32,046/37,400), PSO Compile 31.9 ms/PSO = 2,980 (vs 78.6 ms/PSO = 1,208), WebGPU WGSL Compute 456.8 GFLOPS = 16,446 (vs 244.3 GFLOPS = 8,795). Warm-cache run: Overall 8,942, GPU 40,955, WebGPU 457.6 GFLOPS = 16,474, PSO Compile 33 ms/PSO = 2,879, GPU DCVS level=8 busy=91% failed=0, Memory 4,712/4,708, NPU 640/638."
+
+[[area.evidence]]
+kind = "device"
+reference = "package/GpuDcvsPolicy.h + package/GpuPowerProbe.cpp + drivers/NativeMetal (FIX-55)"
+revision = "0110f7e70cfec453e323d00c85bf37e87d23661b09c6167cffcdb1f3eb3c1f94"
+command = "check-gpu-dcvs-policy-host.py && check-gpu-power-host.py && run_cpp_tests.py && fastboot flash boot_b boot-12gb-smooth.img && Settings inertial glide trace + CC blur benchmark"
+result = "FIX-55 verified live on slot_b (boot-12gb-smooth.img 0110f7e7..., clean base runtime/gpuaddon.bin 8a15768a..., NativeAdrenoMetal 15996448 B sha256=28cfb64a... CDHash=9395a598... 0 _fsync, byte-matched on device): 1) GpuPowerProbe.cpp/GpuDcvsPolicy.h exported sheng_gpu_note_hid_activity(), added idle-submit 0 ms wake in ringWrite(A740_CP_RB_WPTR), set gpu-dcvs-hid-boost=1 default, added gpu-dcvs-glide-ms=900 desktop inertial-scroll floor, and suppressed active display-bound step-down sawtooth while keeping thermal ceiling and idle L1 drop intact; 2) NativeMetalPsoCache.hpp skipped sync fsync on TARGET_OS_IPHONE and NativeAdrenoMetalV2.mm negatively cached missing system AIR cache dirs. Live Settings post-lift glide held L8 across 0..1060 ms (120.0 -> 118.5 -> 100.1 FPS, 0.00% waits>=8ms) and dropped cleanly to L1 (220 MHz) at t=+1256 ms once frames stopped; Control Center 2x blur lifted L1->L8 with waits>=8ms 4.50% -> 0.67%."
 [[area]]
 id = "bluetooth"
 status = "device-verified"

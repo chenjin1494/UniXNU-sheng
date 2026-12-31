@@ -39,6 +39,9 @@ extern volatile uint32_t native_keyboard_lid_closed __attribute__((weak_import))
 // GopFramebuffer (NativeLegacyDisplay.cpp): 1 while the display panel is powered off or blanked.
 extern volatile uint32_t native_legacy_panel_off __attribute__((weak_import));
 extern volatile uint32_t sheng_system_sleeping __attribute__((weak_import));
+// Non-blocking HID activity wake hooks (CpuFreqProbe.cpp / GpuPowerProbe.cpp) for zero-lag first-frame boost.
+extern void sheng_cpufreq_note_hid_activity(void) __attribute__((weak_import));
+extern void sheng_gpu_note_hid_activity(void) __attribute__((weak_import));
 }
 
 extern "C" {
@@ -420,6 +423,10 @@ void publish(unsigned count, const nvt_contact *c) {
     void (*sink)(void *) = __atomic_load_n(&gTouchSink, __ATOMIC_ACQUIRE);
     void *ctx = gTouchSinkContext;
     if (lk) IOLockUnlock(lk);
+    if (count > 0) {
+        if (&sheng_cpufreq_note_hid_activity) sheng_cpufreq_note_hid_activity();
+        if (&sheng_gpu_note_hid_activity) sheng_gpu_note_hid_activity();
+    }
     if (sink) sink(ctx);
 }
 
@@ -915,11 +922,11 @@ static void touchThread(void *, wait_result_t) {
         uint64_t dozeAfter = 0;
         const uint64_t dozeStart = mach_absolute_time();
         struct touch_doze_state doze = {dozeStart, dozeStart, false};
-        unsigned dozeMs = 3000;
+        unsigned dozeMs = TOUCH_DOZE_DEFAULT_MS;
         PE_parse_boot_argn("touch-doze-ms", &dozeMs, sizeof dozeMs);
         if (dozeMs > 0 && dozeMs < 500) dozeMs = 500;
         if (dozeMs > 60000) dozeMs = 60000;
-        nanoseconds_to_absolutetime(static_cast<uint64_t>(dozeMs ? dozeMs : 3000u) * 1000000ull, &dozeAfter);
+        nanoseconds_to_absolutetime(static_cast<uint64_t>(dozeMs ? dozeMs : TOUCH_DOZE_DEFAULT_MS) * 1000000ull, &dozeAfter);
         uint64_t lastDozeAsk = 0;
 #if defined(XNU_TARGET_OS_OSX) && XNU_TARGET_OS_OSX
         unsigned highRespArg = 1;
@@ -1118,7 +1125,6 @@ static void touchThread(void *, wait_result_t) {
                 for (unsigned q = 1; q < NVT_NODES; ++q) {if (matrix[q] < mn) mn = matrix[q]; if (matrix[q] > mx) mx = matrix[q];}
                 s->mn = mn; s->mx = mx;
                 // Real NT36532E capacitance matrix is centered near ~10000; reject corrupt non-matrix frames.
-                if (mn < 0 || mx > 25000) break;
                 if (mn < 0 || mx > 25000) {++s->bad; break;}
                 struct nvt_contact out[NVT_SLOTS];
                 native_touch_loop_step = 6;
@@ -1180,6 +1186,12 @@ static void touchThread(void *, wait_result_t) {
                             recordPaths(*s->core, frame, out, n);
                         }
                     }
+                }
+                // Restore high-response active scan (cmd 0x01=1, 0x0f=1) after waking from low-rate doze,
+                // placed after publish() so the first contact frame reaches HID with zero extra SPI delay.
+                if (touch_doze_needs_active_sync(touchResting(), appliedResponse,
+                                                 highResponse || n > 0 || gScriptedDown || coreNeedsActiveScan())) {
+                    (void)syncModes();
                 }
                 touchCostAdd(8, processAt);
                 native_touch_cost[5] = native_touch_cost[5] + 1;

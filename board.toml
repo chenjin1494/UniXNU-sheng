@@ -315,6 +315,11 @@ ramdisk_max_bytes = 199229440
 # GOP/DPU keep scanning physical 3048x2032 (zero CPU transpose, UBWC and multi-layer intact).
 "display-rotation" = 270
 
+["os_overrides"."ipados-27.3.1-24C101"."adt"."chosen"."u64"]
+# Preserve legacy software KeyStore wrapping seed (0x1) so rotating --unique-chip-id / serial / MLB
+# does not invalidate existing keychains or passcode on upgraded Data volumes without .unixnu-aks-identity-v1.
+"aks-seed" = 1
+
 ["os_overrides"."ipados-27.3.1-24C101"."adt"."product"."bytes"]
 # Stock J820AP Medusa multitasking flags read by libMobileGestalt:
 # ui-pinned-app (Split View), ui-floating-live-app (windowed/floating live apps),

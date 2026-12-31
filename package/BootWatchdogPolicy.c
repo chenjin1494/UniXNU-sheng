@@ -70,7 +70,22 @@ static const char lite_jobs[] __attribute__((section("__DATA_CONST,__const"))) =
  "com.apple.diagnosticspushd,com.apple.diagnosticservicesd,com.apple.enhancedloggingd,"
  "com.apple.geoanalyticsd,com.apple.appinstallationmetricsd,com.apple.usbctelemetryd,"
  "com.apple.libsqlite3.dbtelemetryd,com.apple.diagnosticscheckupd,com.apple.hangtelemetryd,"
- "com.apple.hangreporter,com.apple.ecosystemanalyticsd,com.apple.perfdiagsselfenabled"
+ "com.apple.hangreporter,com.apple.ecosystemanalyticsd,com.apple.perfdiagsselfenabled,"
+ // Smoothness trim (verified against 24C101 System/Library/xpc/launchd.plist):
+ // - com.apple.contextstored: third member of the documented XPC wait cycle (with identityservicesd/locationd).
+ // - NFC / Secure Element / Apple Pay / UARP / Vision companion (no hardware on sheng).
+ // - Ad attribution, ComputeSafeguards telemetry, batterytrapd, symptomsd-diag, parsec-fbf, and remaining Find My daemons.
+ // Keep siriactionsd, familycircled, appstored, amsengagementd, cameracaptured, UVCAssistant, biometrickitd, coreauthd,
+ // symptomsd, aonsensed (routined/wifid/nearbyd spin-retry com.apple.aonsensed.xpc on ENOENT), healthd, sleepd,
+ // visionhwserverd, and ReportCrash intact.
+ "com.apple.contextstored,"
+ "com.apple.nfcd,com.apple.seld,com.apple.merchantd,com.apple.softposreaderd,"
+ "com.apple.uarpd,com.apple.uarpassetmanagerd,com.apple.uarphidd,com.apple.uarppersonalizationd,"
+ "com.apple.visioncompaniond,"
+ "com.apple.ap.adprivacyd,com.apple.ap.promotedcontentd,"
+ "com.apple.batterytrapd,com.apple.powerexceptionsd,"
+ "com.apple.symptomsd-diag,com.apple.parsec-fbf,"
+ "com.apple.findmy.findmylocated,com.apple.icloud.findmydeviced"
 #endif
  ;
 // The board's always-on switches (pexpert/gen/bootargs.c reads them after the command line, which wins), so the boot loader's line,

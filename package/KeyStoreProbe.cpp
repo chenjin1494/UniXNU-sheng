@@ -302,7 +302,11 @@ size_t native_aks_device_id(uint8_t *out, size_t capacity) {
     }
 #endif
     IORegistryEntry *chosen = IORegistryEntry::fromPath("/chosen", gIODTPlane);
-    OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+    // Optional /chosen/aks-seed keeps existing Data-volume keychains decryptable when rotating /chosen/unique-chip-id.
+    OSData *id = chosen ? OSDynamicCast(OSData, chosen->getProperty("aks-seed")) : nullptr;
+    if (!id || id->getLength() < 8 || id->getLength() > capacity) {
+        id = chosen ? OSDynamicCast(OSData, chosen->getProperty("unique-chip-id")) : nullptr;
+    }
     size_t n = 0;
     if (id && id->getLength() >= 8 && id->getLength() <= capacity) {
         const uint8_t *bytes = static_cast<const uint8_t *>(id->getBytesNoCopy());

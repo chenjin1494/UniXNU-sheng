@@ -530,6 +530,12 @@ cmd = ["bash", "-c", "cc -O2 -Wall -Wextra drivers/ShengNovatekTouch/NvtTouchCor
 script = "drivers/ShengNovatekTouch/Test/touch-core.c"
 
 [[test]]
+id = "touch-doze"
+label = "触控 Doze 窗口与高响应恢复单测"
+cmd = ["python3", "scripts/check-touch-doze-host.py"]
+script = "scripts/check-touch-doze-host.py"
+
+[[test]]
 id = "wifi-scan"
 label = "Wi-Fi 扫描结构测试"
 cmd = ["python3", "scripts/check-wifi-scan-host.py"]

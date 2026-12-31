@@ -2,6 +2,10 @@ Release idle Prime X3 (CPU 7) for foreground/UI-initiated threads (edge-prime-id
 - Classify threads with base_pri >= BASEPRI_USER_INITIATED (or sched_pri >= BASEPRI_FOREGROUND) as
   prime role >= 1 so sustained single-thread foreground work (e.g. WebContent JS/WASM) is not
   demoted to role == 0 by sched_decay.
+- Also classify focal UI application coalition threads (THREAD_GROUP_FLAGS_UI_APP without
+  THREAD_GROUP_FLAGS_EFFICIENT/BEST_EFFORT) with base_pri >= BASEPRI_DEFAULT (31) as role 1, so
+  foreground app/WebKit.WebContent main threads at default priority can use an idle Prime X3
+  without letting background daemons or utility/background threads wake CPU 7.
 - Reserve Prime X3 in sheng_prime_reserved_for_render() only while CPU 7 is actively running a
   role >= 3 GPU render thread or dispatching, instead of blocking role 1/2 whenever a 250 ms
   compositor lease is alive while CPU 7 sits idle. Real role >= 3 render threads still reclaim
@@ -20,8 +24,23 @@ diff --git a/osfmk/kern/sched_prim.c b/osfmk/kern/sched_prim.c
  
  /* Per-CPU atomic running role published by each CPU itself in processor_state_update_{from_thread,idle}():
   * 0 = other/idle, 1 = BASEPRI_FOREGROUND, 2 = THREAD_GROUP_FLAGS_CRITICAL, 3 = active GPU render thread.
-@@ -359,7 +360,12 @@
- 		return 2u;
+@@ -355,11 +356,25 @@
+ 	}
+ #if CONFIG_THREAD_GROUPS
+ 	struct thread_group *tg = thread_group_get(thread);
+-	if (tg != NULL && (thread_group_get_flags(tg) & THREAD_GROUP_FLAGS_CRITICAL) != 0u) {
+-		return 2u;
++	if (tg != NULL) {
++		const uint32_t tg_flags = thread_group_get_flags(tg);
++		if ((tg_flags & THREAD_GROUP_FLAGS_CRITICAL) != 0u) {
++			return 2u;
++		}
++		if (sheng_edge_prime_idle_fg &&
++		    (tg_flags & THREAD_GROUP_FLAGS_UI_APP) != 0u &&
++		    (tg_flags & (THREAD_GROUP_FLAGS_EFFICIENT | THREAD_GROUP_FLAGS_BEST_EFFORT)) == 0u &&
++		    thread->base_pri >= BASEPRI_DEFAULT) {
++			return 1u;
++		}
  	}
  #endif
 -	if (thread->sched_pri >= BASEPRI_FOREGROUND) {

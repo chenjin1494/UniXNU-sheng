@@ -483,6 +483,8 @@ static void cleanup() {
     sheng_power_mode = 0;
     native_legacy_panel_off = 0;
     sheng_system_sleeping = 0;
+    gGovHidWake = 0;
+    gGovAllowHidWake = 0;
 }
 static void checkNoMmioRead() {
     // Poison the live register virtual addresses; any attempted rd32/wr32 in either cached read path faults.
@@ -2314,11 +2316,25 @@ static int d0HidBoostTest() {
     r = runIdleWithClick(false, 10, 4);
     CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1536000);
 
-    // 3. Active GPU render (gaming: active_gpu_render=true): d0 MUST NOT lift (stays 768 MHz), d1 still boosts.
+    // 3a. Sustained 3D GPU render (gaming: renderFraming=true via framing + hasGpuRender + gpu_busy >= 250):
+    //     d0 MUST NOT lift (stays 768 MHz), d1 still boosts.
     setup();
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(3u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 450u;
+    gIncrementSubmitOnSleep = true;
     r = runIdleWithClick(true, 10, 4);
     CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 768000 && r[2] == 2803200);
+
+    // 3b. Desktop UI Metal commit (hasGpuRender=true lease active, but low GPU busy & no sustained renderFraming):
+    //     d0 MUST still lift to 1536 MHz so normal iPadOS/desktop clicks do not stall XPC daemons.
+    setup();
+    gHostGpuRenderActive.store(true, std::memory_order_relaxed);
+    gHostPrimeRole.store(0u, std::memory_order_relaxed);
+    sheng_gpu_busy_pm = 60u;
+    gIncrementSubmitOnSleep = false;
+    r = runIdleWithClick(false, 10, 4);
+    CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1536000 && r[2] == 2803200);
 
     // 4. Balanced Low Power Mode (SHENG_PM_LOW_POWER): d0 stays 768 MHz.
     setup();
@@ -2348,6 +2364,95 @@ static int d0HidBoostTest() {
     native_thermal_now[0] = 98000;
     r = runIdleWithClick(true, 10, 4);
     CHECK(r[0] == 768000 && r[3] == 1u && r[1] == 1382400);
+
+    // 9. Immediate HID wake hook sheng_cpufreq_note_hid_activity():
+    //    - Armed only while outside an active boost on a live panel (gGovAllowHidWake == 1).
+    //    - Triggers boost immediately even before native_hid_input_events increments.
+    //    - Suppressed while boost is active (gGovAllowHidWake == 0) so 120-240 Hz drags never interrupt
+    //      poll_active_ms, while normal hidActivity() still renews boostEnd without double-counting boosts.
+    //    - Re-arms after boost expires so the next touch triggers an immediate wake again.
+    //    - Gated off while panel-off or sleeping.
+    setup();
+    // Before governor starts, note_hid_activity is a safe no-op.
+    sheng_cpufreq_note_hid_activity();
+    CHECK(gGovHidWake == 0u && gGovAllowHidWake == 0u);
+    {
+        // Step 0..10: idle (~16 ms/step); step 10: kick -> boost 1000 ms (~125 active 8 ms steps);
+        // step 11: while boost active, kick MUST be suppressed (gGovAllowHidWake == 0, gGovHidWake stays 0);
+        // step 155: boost has expired -> gGovAllowHidWake == 1 -> second kick wakes immediately (boosts == 2).
+        gBusySchedule.assign(162, {0, 0, 0, 0, 0, 0, 0, 0});
+        gSleepCalls = 0;
+        gSleepGated = false;
+        native_cpufreq_boosts = 0;
+        uint32_t preD1 = 0, kickedD0 = 0, kickedD1 = 0, kickedFlag = 0, boostsAtKick = 0, boostsDuringDrag = 0;
+        uint32_t allowDuringBoost = 1u, wakeDuringBoost = 1u;
+        uint32_t allowAfterExpire = 0u, secondFlag = 0u, secondD1 = 0u, boostsAtSecond = 0u;
+        gOnSleepStep = [&](size_t step) {
+            if (step == 10) {
+                preD1 = gDomain[1].votedKHz;
+                CHECK(gGovAllowHidWake == 1u);
+                sheng_cpufreq_note_hid_activity();
+                CHECK(gGovHidWake == 1u);
+            } else if (step == 11) {
+                kickedD0 = gDomain[0].votedKHz;
+                kickedD1 = gDomain[1].votedKHz;
+                kickedFlag = gSnapshot.flags & 1u;
+                boostsAtKick = native_cpufreq_boosts;
+                CHECK(gGovHidWake == 0u);
+                // Active boost must disarm immediate wake so continuous drags do not interrupt poll_active_ms.
+                allowDuringBoost = gGovAllowHidWake;
+                sheng_cpufreq_note_hid_activity();
+                wakeDuringBoost = gGovHidWake;
+                // Normal HID count increment still extends the active boost without double-counting.
+                native_hid_input_events[6] = native_hid_input_events[6] + 1;
+            } else if (step == 13) {
+                boostsDuringDrag = native_cpufreq_boosts;
+            } else if (step == 155) {
+                // Boost has expired (> 1000 ms after step 11 renewal): immediate wake must be re-armed.
+                CHECK((gSnapshot.flags & 1u) == 0u);
+                allowAfterExpire = gGovAllowHidWake;
+                sheng_cpufreq_note_hid_activity();
+                CHECK(gGovHidWake == 1u);
+            } else if (step == 156) {
+                secondFlag = gSnapshot.flags & 1u;
+                secondD1 = gDomain[1].votedKHz;
+                boostsAtSecond = native_cpufreq_boosts;
+            }
+        };
+        try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+        CHECK(preD1 < 2803200u);
+        CHECK(kickedFlag == 1u && kickedD0 == 1536000u && kickedD1 == 2803200u);
+        CHECK(boostsAtKick == 1u && boostsDuringDrag == 1u);
+        CHECK(allowDuringBoost == 0u && wakeDuringBoost == 0u);
+        CHECK(allowAfterExpire == 1u && secondFlag == 1u && secondD1 == 2803200u && boostsAtSecond == 2u);
+    }
+    // Panel-off must disarm immediate HID wake.
+    setup();
+    native_legacy_panel_off = 1;
+    {
+        gBusySchedule.assign(4, {0, 0, 0, 0, 0, 0, 0, 0});
+        gSleepCalls = 0;
+        gSleepGated = false;
+        gOnSleepStep = [&](size_t step) {
+            if (step == 2) {
+                CHECK(gGovAllowHidWake == 0u);
+                sheng_cpufreq_note_hid_activity();
+                CHECK(gGovHidWake == 0u);
+            }
+        };
+        try { governorThread(nullptr, 0); } catch (const StopSampler &) {}
+        gOnSleepStep = nullptr;
+    }
+    // System sleep / quiesceForSleep must disarm immediate HID wake.
+    setup();
+    gGovAllowHidWake = 1u;
+    sheng_system_sleeping = 1;
+    sheng_cpufreq_note_hid_activity();
+    CHECK(gGovHidWake == 0u);
+    sheng_system_sleeping = 0;
+    sheng_cpufreq_sleep_quiesce();
+    CHECK(gGovAllowHidWake == 0u && gGovHidWake == 0u);
 
     gHostGpuRenderActive.store(true, std::memory_order_relaxed);
     gHostPrimeRole.store(3u, std::memory_order_relaxed);
